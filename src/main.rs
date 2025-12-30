@@ -21,7 +21,11 @@ struct AppConfig {
     ip: String,
     username: String,
     monitor_index: Option<usize>,
+    #[serde(default = "default_stability")]
+    stability_bonus: f32,
 }
+
+fn default_stability() -> f32 { 1.0 }
 
 #[derive(Debug, Clone, Copy)]
 struct ColorStats {
@@ -44,9 +48,9 @@ async fn main() -> Result<()> {
     // Check for existing config
     let config_path = "config.json";
     let mut config: AppConfig = if let Ok(content) = fs::read_to_string(config_path) {
-        serde_json::from_str(&content).unwrap_or(AppConfig { ip: String::new(), username: String::new(), monitor_index: None })
+        serde_json::from_str(&content).unwrap_or(AppConfig { ip: String::new(), username: String::new(), monitor_index: None, stability_bonus: 1.0 })
     } else {
-        AppConfig { ip: String::new(), username: String::new(), monitor_index: None }
+        AppConfig { ip: String::new(), username: String::new(), monitor_index: None, stability_bonus: 1.0 }
     };
     
     // 2. Monitor Selection (if needed)
@@ -198,8 +202,14 @@ async fn main() -> Result<()> {
 
     // Loop
     loop {
+        // Create list of previously active colors for stability bonus
+        let previous_colors: Vec<(u16, u8, u8)> = last_light_colors.iter().filter_map(|&c| c).collect();
+
         // Capture frame
-        let palette = capture_and_process(&conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth)?;
+        let palette = capture_and_process(
+            &conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth, 
+            &previous_colors, config.stability_bonus
+        )?;
         
         if palette.is_empty() {
              tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -333,6 +343,8 @@ fn capture_and_process(
     width: u16,
     height: u16,
     _depth: u8,
+    previous_colors: &[(u16, u8, u8)],
+    stability_bonus: f32,
 ) -> Result<Vec<ColorStats>> {
     let cookie = conn.shm_get_image(
         root,
@@ -351,7 +363,7 @@ fn capture_and_process(
     let len = (width as usize) * (height as usize) * 4;
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
     
-    let stats = analyze_colors(data);
+    let stats = analyze_colors(data, previous_colors, stability_bonus);
     
     println!("--- Frame Palette (HSV) ---");
     // ... printing logic ...
@@ -400,7 +412,7 @@ fn setup_shm(
     Ok((shm_id, shm_ptr as *mut u8, shm_seg))
 }
 
-fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
+fn analyze_colors(data: &[u8], previous_colors: &[(u16, u8, u8)], bonus: f32) -> Vec<ColorStats> {
     let mut cluster_counts: HashMap<(u16, u8, u8), u32> = HashMap::new();
     
     let h_step = 15; 
@@ -429,7 +441,13 @@ fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
     let mut candidates: Vec<ColorStats> = cluster_counts
         .into_iter()
         .map(|((h, s, v), count)| {
-            let weight = calculate_weight(h, s, v);
+            let mut weight = calculate_weight(h, s, v);
+            
+            // Apply stability bonus if this color was present previously
+            if previous_colors.iter().any(|&(ph, ps, pv)| ph == h && ps == s && pv == v) {
+                weight += bonus;
+            }
+
             ColorStats {
                 h, s, v,
                 count,
