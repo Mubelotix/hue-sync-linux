@@ -9,6 +9,17 @@ use std::sync::Arc;
 use hueclient::{Bridge, CommandLight, CommandLightColor, CommandLightDimming, XY};
 // If hueclient::Bridge is top level, I will adjust. User said hueclient::Bridge::for_ip.
 
+
+
+use serde::{Serialize, Deserialize};
+use std::fs;
+
+#[derive(Serialize, Deserialize)]
+struct BridgeConfig {
+    ip: String,
+    username: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ColorStats {
     h: u16,   // 0-360
@@ -22,32 +33,73 @@ struct ColorStats {
 #[tokio::main]
 async fn main() -> Result<()> {
     // 1. Hue Setup
-    print!("Enter Hue Bridge IP: ");
-    io::stdout().flush()?;
-    let mut ip_str = String::new();
-    io::stdin().read_line(&mut ip_str)?;
-    let ip_str = ip_str.trim();
     
-    // Parse IP into [u8; 4]
-    let ip_parts: Vec<u8> = ip_str.split('.')
-        .map(|s| s.parse().expect("Invalid IP component"))
-        .collect();
-    if ip_parts.len() != 4 {
-        anyhow::bail!("Invalid IP address format");
+    // Check for existing config
+    let config_path = "bridge_config.json";
+    let mut auth_bridge: Option<Arc<Bridge>> = None;
+    let mut config: Option<BridgeConfig> = None;
+
+    if let Ok(content) = fs::read_to_string(config_path) {
+        if let Ok(cfg) = serde_json::from_str::<BridgeConfig>(&content) {
+             println!("Found stored configuration for Bridge at {}", cfg.ip);
+             
+             // Try to connect
+             if let Ok(ip_parts) = parse_ip(&cfg.ip) {
+                 let bridge = Bridge::for_ip(ip_parts).with_user(&cfg.username);
+                 
+                 // Verify connection by getting lights
+                 match bridge.get_all_lights().await {
+                     Ok(_) => {
+                         println!("Successfully reconnected using stored credentials.");
+                         auth_bridge = Some(Arc::new(bridge));
+                         config = Some(cfg);
+                     },
+                     Err(e) => {
+                         println!("Stored credentials failed: {:?}", e);
+                         // Fall out to registration
+                     }
+                 }
+             }
+        }
     }
-    let ip_array = [ip_parts[0], ip_parts[1], ip_parts[2], ip_parts[3]];
-    
-    let bridge = hueclient::Bridge::for_ip(ip_array);
-    
-    println!("Please press the link button on the Hue Bridge, then press Enter here.");
-    let mut _input = String::new();
-    io::stdin().read_line(&mut _input)?;
-    
-    println!("Registering...");
-    let auth_bridge = Arc::new(bridge.register_application("hue-sync-linux").await
-        .map_err(|e| anyhow::anyhow!("Failed to register: {:?}", e))?);
+
+    if auth_bridge.is_none() {
+        print!("Enter Hue Bridge IP: ");
+        io::stdout().flush()?;
+        let mut ip_str = String::new();
+        io::stdin().read_line(&mut ip_str)?;
+        let ip_str = ip_str.trim().to_string();
         
-    println!("Bridge registered! Finding lights...");
+        let ip_array = parse_ip(&ip_str).context("Invalid IP address")?;
+        
+        let bridge = Bridge::for_ip(ip_array);
+        
+        println!("Please press the link button on the Hue Bridge, then press Enter here.");
+        let mut _input = String::new();
+        io::stdin().read_line(&mut _input)?;
+        
+        println!("Registering...");
+        let registered = bridge.register_application("hue-sync-linux").await
+            .map_err(|e| anyhow::anyhow!("Failed to register: {:?}", e))?;
+            
+        let username = registered.application_key.clone();
+        println!("Registered successfully! Key: {}", username);
+        
+        // Save config
+        let new_config = BridgeConfig {
+            ip: ip_str,
+            username: username,
+        };
+        let json = serde_json::to_string_pretty(&new_config)?;
+        fs::write(config_path, json)?;
+        println!("Configuration saved to {}", config_path);
+        
+        auth_bridge = Some(Arc::new(registered));
+    }
+    
+    let auth_bridge = auth_bridge.unwrap(); // Safe
+        
+    println!("Finding lights...");
     let lights = auth_bridge.get_all_lights().await
         .map_err(|e| anyhow::anyhow!("Failed to get lights: {:?}", e))?;
         
@@ -374,4 +426,14 @@ fn rgb_to_xy(r: u8, g: u8, b: u8) -> (f32, f32) {
     let y_final = y / (x + y + z);
     
     if x_final.is_nan() { (0.0, 0.0) } else { (x_final, y_final) }
+}
+
+fn parse_ip(ip_str: &str) -> Result<[u8; 4]> {
+    let parts: Vec<u8> = ip_str.split('.')
+        .map(|s| s.parse().unwrap_or(0))
+        .collect();
+    if parts.len() != 4 {
+        anyhow::bail!("Invalid IP format");
+    }
+    Ok([parts[0], parts[1], parts[2], parts[3]])
 }

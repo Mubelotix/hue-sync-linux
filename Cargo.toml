@@ -10,3 +10,5 @@ x11rb = { version = "0.13", features = ["allow-unsafe-code", "shm"] }
 color-name = "1.1"
 hueclient = "*"
 tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
