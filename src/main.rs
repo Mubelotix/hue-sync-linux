@@ -547,6 +547,7 @@ fn calculate_weight(_h: u16, s: u8, v: u8) -> f32 {
     1.0 + (score * 20.0)
 }
 
+#[allow(non_snake_case)]
 fn rgb_to_xy(r: u8, g: u8, b: u8) -> (f32, f32) {
     let r = r as f32 / 255.0;
     let g = g as f32 / 255.0;
@@ -557,15 +558,22 @@ fn rgb_to_xy(r: u8, g: u8, b: u8) -> (f32, f32) {
     let b = if b > 0.04045 { ((b + 0.055) / 1.055).powf(2.4) } else { b / 12.92 };
 
     // Standard sRGB D65 Matrix
-    let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
-    let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
-    let z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041;
+    // Standard sRGB D65 Matrix
+    let X = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
+    let Y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
+    let Z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041;
 
     // Standard Wide RGB D65 conversion
-    let x_final = x / (x + y + z);
-    let y_final = y / (x + y + z);
+    let sum = X + Y + Z;
+    if sum == 0.0 {
+        // Return white point for black (to avoid blue artifact at 0,0)
+        return (0.3127, 0.3290);
+    }
+
+    let x = X / sum;
+    let y = Y / sum;
     
-    if x_final.is_nan() { (0.0, 0.0) } else { (x_final, y_final) }
+    (x, y)
 }
 
 fn parse_ip(ip_str: &str) -> Result<[u8; 4]> {
