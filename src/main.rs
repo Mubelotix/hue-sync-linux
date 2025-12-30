@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::io::{self, Write};
 use x11rb::connection::{Connection, RequestConnection};
@@ -206,61 +206,83 @@ async fn main() -> Result<()> {
              continue;
         }
 
-        for (i, light_id) in light_ids.iter().enumerate() {
-            // Distribute colors: Light 0 -> Color 0, Light 1 -> Color 1, etc.
-            // Wrap around if we have more lights than colors.
-            let color = &palette[i % palette.len()];
-            
-            let curr_val = (color.h, color.s, color.v);
-            
-            // Check if THIS specific light needs an update
-            if last_light_colors[i] == Some(curr_val) {
-                 continue;
-            }
-            last_light_colors[i] = Some(curr_val);
+        // 1. Determine assignments (Sticky Logic)
+        let mut new_assignments: Vec<Option<ColorStats>> = vec![None; light_ids.len()];
+        let mut used_palette_indices: HashSet<usize> = HashSet::new();
 
-            // Update lights
-            // Hue API:
-            // hue: 0 - 65535 (our h is 0-360)
-            // sat: 0 - 254   (our s is 0-100)
-            // bri: 0 - 254   (our v is 0-100)
-            
-            let _hue_val = ((color.h as u32 * 65535) / 360) as u16;
-            let _sat_val = ((color.s as u32 * 254) / 100) as u8;
-            let bri_val = color.v as f32;
-            
-            let (r, g, b) = hsv_to_rgb(color.h, color.s, color.v);
-            let (x, y) = rgb_to_xy(r, g, b);
-                
-            let cmd = CommandLight {
-                on: Some(hueclient::On { on: true }), 
-                dimming: Some(CommandLightDimming {
-                    brightness: bri_val as f32, 
-                }),
-                color: Some(CommandLightColor {
-                    xy: XY { x, y },
-                }),
-                dynamics: None,
-                color_temperature: None,
-            };
-            
-            let bridge = auth_bridge.clone();
-            let id = light_id.clone();
-            // let cmd = cmd.clone(); // cmd implements Copy? No, it has Option fields. But struct might be Clone.
-            // CommandLight usually derives Clone. Let's assume yes or verify.
-            // Wait, CommandLight defined in library. usually Clone.
-            // If not, we construct it inside spawn? No, construct outside.
-            // Actually, `cmd` is created inside the loop iteration, so we can just move it if we only spawn once per iteration.
-            // But we are inside `for (i, light_id)`. We create ONE cmd per light.
-            // So we can move `cmd` into the spawn.
-            
-            tokio::spawn(async move {
-                let e = bridge.set_light_state(&id, &cmd).await;
-                if let Err(e) = e {
-                     // Check debug env var? Or just print sparingly?
-                     // println!("Failed to set light state: {:?}", e);
+        // Pass 1: Stickiness (Keep previous color if it still exists)
+        for (i, prev_opt) in last_light_colors.iter().enumerate() {
+            if let Some((ph, ps, pv)) = prev_opt {
+                // Find if this color exists in new palette
+                // We look for exact match in quantized bucket
+                if let Some(pos) = palette.iter().position(|c| c.h == *ph && c.s == *ps && c.v == *pv) {
+                    if !used_palette_indices.contains(&pos) {
+                        new_assignments[i] = Some(palette[pos]);
+                        used_palette_indices.insert(pos);
+                    }
                 }
-            });
+            }
+        }
+
+        // Pass 2: Fill empty slots with unused best colors
+        for i in 0..light_ids.len() {
+            if new_assignments[i].is_none() {
+                // Find first unused
+                if let Some(pos) = (0..palette.len()).find(|idx| !used_palette_indices.contains(idx)) {
+                     new_assignments[i] = Some(palette[pos]);
+                     used_palette_indices.insert(pos);
+                } else {
+                    // Fallback: Reuse colors if we ran out (Round Robin fallback)
+                    new_assignments[i] = Some(palette[i % palette.len()]);
+                }
+            }
+        }
+
+        for (i, light_id) in light_ids.iter().enumerate() {
+            if let Some(color) = new_assignments[i] {
+                let curr_val = (color.h, color.s, color.v);
+                
+                // Check if THIS specific light needs an update
+                if last_light_colors[i] == Some(curr_val) {
+                     continue;
+                }
+                last_light_colors[i] = Some(curr_val);
+    
+                // Update lights
+                // Hue API:
+                // hue: 0 - 65535 (our h is 0-360)
+                // sat: 0 - 254   (our s is 0-100)
+                // bri: 0 - 254   (our v is 0-100)
+                
+                let _hue_val = ((color.h as u32 * 65535) / 360) as u16;
+                let _sat_val = ((color.s as u32 * 254) / 100) as u8;
+                let bri_val = color.v as f32;
+                
+                let (r, g, b) = hsv_to_rgb(color.h, color.s, color.v);
+                let (x, y) = rgb_to_xy(r, g, b);
+                    
+                let cmd = CommandLight {
+                    on: Some(hueclient::On { on: true }), 
+                    dimming: Some(CommandLightDimming {
+                        brightness: bri_val as f32, 
+                    }),
+                    color: Some(CommandLightColor {
+                        xy: XY { x, y },
+                    }),
+                    dynamics: None,
+                    color_temperature: None,
+                };
+                
+                let bridge = auth_bridge.clone();
+                let id = light_id.clone();
+                
+                tokio::spawn(async move {
+                    let e = bridge.set_light_state(&id, &cmd).await;
+                    if let Err(e) = e {
+                         // println!("Failed to set light state: {:?}", e);
+                    }
+                });
+            }
         }
         
         // Wait ~50ms to throttle
