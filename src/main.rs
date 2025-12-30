@@ -206,35 +206,64 @@ async fn main() -> Result<()> {
              continue;
         }
 
-        // 1. Determine assignments (Sticky Logic)
-        let mut new_assignments: Vec<Option<ColorStats>> = vec![None; light_ids.len()];
-        let mut used_palette_indices: HashSet<usize> = HashSet::new();
+        // Only consider top N candidates for assignment to avoid sticking to noise
+        let palette: Vec<ColorStats> = palette.into_iter().take(8).collect();
 
-        // Pass 1: Stickiness (Keep previous color if it still exists)
-        for (i, prev_opt) in last_light_colors.iter().enumerate() {
-            if let Some((ph, ps, pv)) = prev_opt {
-                // Find if this color exists in new palette
-                // We look for exact match in quantized bucket
-                if let Some(pos) = palette.iter().position(|c| c.h == *ph && c.s == *ps && c.v == *pv) {
-                    if !used_palette_indices.contains(&pos) {
-                        new_assignments[i] = Some(palette[pos]);
-                        used_palette_indices.insert(pos);
-                    }
-                }
+        // 1. Prepare candidates (Top N, where N = number of lights)
+        // Ensure we have exactly enough candidates (cycle if needed)
+        let mut candidates: Vec<ColorStats> = palette.iter().take(light_ids.len()).cloned().collect();
+        if !palette.is_empty() && candidates.len() < light_ids.len() {
+             let mut i = 0;
+             while candidates.len() < light_ids.len() {
+                 candidates.push(palette[i % palette.len()].clone());
+                 i += 1;
+             }
+        }
+
+        // 2. Calculate Costs (Edges)
+        struct Edge { light_idx: usize, cand_idx: usize, dist: i32 }
+        let mut edges = Vec::with_capacity(light_ids.len() * candidates.len());
+
+        for (l_idx, prev_color) in last_light_colors.iter().enumerate() {
+            for (c_idx, cand) in candidates.iter().enumerate() {
+                let dist = if let Some(prev) = prev_color {
+                    color_dist(*prev, (cand.h, cand.s, cand.v))
+                } else {
+                     // No history = low priority
+                     i32::MAX 
+                };
+                edges.push(Edge { light_idx: l_idx, cand_idx: c_idx, dist });
             }
         }
 
-        // Pass 2: Fill empty slots with unused best colors
+        // 3. Greedy Match
+        edges.sort_by_key(|e| e.dist);
+
+        let mut new_assignments = vec![None; light_ids.len()];
+        let mut used_candidates = vec![false; candidates.len()];
+        let mut assigned_lights = vec![false; light_ids.len()];
+
+        for edge in edges {
+            if !assigned_lights[edge.light_idx] && !used_candidates[edge.cand_idx] {
+                new_assignments[edge.light_idx] = Some(candidates[edge.cand_idx]);
+                assigned_lights[edge.light_idx] = true;
+                used_candidates[edge.cand_idx] = true;
+            }
+        }
+        
+        // Safety fallback (assign any unused to any unassigned)
+        // Should rarely be needed if candidates.len() >= lights.len()
         for i in 0..light_ids.len() {
             if new_assignments[i].is_none() {
-                // Find first unused
-                if let Some(pos) = (0..palette.len()).find(|idx| !used_palette_indices.contains(idx)) {
-                     new_assignments[i] = Some(palette[pos]);
-                     used_palette_indices.insert(pos);
-                } else {
-                    // Fallback: Reuse colors if we ran out (Round Robin fallback)
-                    new_assignments[i] = Some(palette[i % palette.len()]);
-                }
+                 if let Some(c_idx) = used_candidates.iter().position(|&used| !used) {
+                     new_assignments[i] = Some(candidates[c_idx]);
+                     used_candidates[c_idx] = true;
+                 } else {
+                     // Truly desperation, just reuse first candidate
+                      if let Some(first) = candidates.first() {
+                           new_assignments[i] = Some(*first);
+                      }
+                 }
             }
         }
 
@@ -414,6 +443,23 @@ fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
     
     candidates
 }
+
+fn color_dist(c1: (u16, u8, u8), c2: (u16, u8, u8)) -> i32 {
+    let (h1, s1, v1) = c1;
+    let (h2, s2, v2) = c2;
+    
+    let h_diff = (h1 as i32 - h2 as i32).abs();
+    let h_diff = if h_diff > 180 { 360 - h_diff } else { h_diff };
+    
+    let s_diff = (s1 as i32 - s2 as i32).abs();
+    let v_diff = (v1 as i32 - v2 as i32).abs();
+    
+    // Weight hue higher? 
+    // H: 0-180, S: 0-100, V: 0-100.
+    // Scales are comparable.
+    h_diff * h_diff + s_diff * s_diff + v_diff * v_diff
+}
+
 
 fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     let r_f = r as f32 / 255.0;
