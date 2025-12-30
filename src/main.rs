@@ -336,13 +336,6 @@ fn capture_and_process(
         );
     }
     
-    if let Some(winner) = stats.first() {
-        let (r, g, b) = hsv_to_rgb(winner.h, winner.s, winner.v);
-        let name = color_name::css::Color::similar([r, g, b]);
-        println!("=> Primary: HSV({:3}, {:3}%, {:3}%) ({})", 
-            winner.h, winner.s, winner.v, name);
-        println!("---------------------------");
-    }
     println!("---------------------------");
     
     // Return all discovered stats (candidates) for multi-light assignment
