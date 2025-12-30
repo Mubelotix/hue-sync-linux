@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ptr;
+use std::io::{self, Write};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shm::{ConnectionExt as ShmConnectionExt, Seg as ShmSeg};
 use x11rb::protocol::xproto::{ImageFormat, Window};
+use std::sync::Arc;
+use hueclient::{Bridge, CommandLight, CommandLightColor, CommandLightDimming, XY};
+// If hueclient::Bridge is top level, I will adjust. User said hueclient::Bridge::for_ip.
 
 #[derive(Debug, Clone, Copy)]
 struct ColorStats {
@@ -15,7 +19,42 @@ struct ColorStats {
     final_score: f32,
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
+    // 1. Hue Setup
+    print!("Enter Hue Bridge IP: ");
+    io::stdout().flush()?;
+    let mut ip_str = String::new();
+    io::stdin().read_line(&mut ip_str)?;
+    let ip_str = ip_str.trim();
+    
+    // Parse IP into [u8; 4]
+    let ip_parts: Vec<u8> = ip_str.split('.')
+        .map(|s| s.parse().expect("Invalid IP component"))
+        .collect();
+    if ip_parts.len() != 4 {
+        anyhow::bail!("Invalid IP address format");
+    }
+    let ip_array = [ip_parts[0], ip_parts[1], ip_parts[2], ip_parts[3]];
+    
+    let bridge = hueclient::Bridge::for_ip(ip_array);
+    
+    println!("Please press the link button on the Hue Bridge, then press Enter here.");
+    let mut _input = String::new();
+    io::stdin().read_line(&mut _input)?;
+    
+    println!("Registering...");
+    let auth_bridge = Arc::new(bridge.register_application("hue-sync-linux").await
+        .map_err(|e| anyhow::anyhow!("Failed to register: {:?}", e))?);
+        
+    println!("Bridge registered! Finding lights...");
+    let lights = auth_bridge.get_all_lights().await
+        .map_err(|e| anyhow::anyhow!("Failed to get lights: {:?}", e))?;
+        
+    println!("Found {} lights. Starting sync...", lights.len());
+    let light_ids: Vec<String> = lights.into_iter().map(|l| l.id).collect();
+
+    // 2. X11 Setup
     let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
@@ -38,12 +77,138 @@ fn main() -> Result<()> {
 
     println!("SHM initialized. Starting capture loop...");
 
+    let mut last_light_colors: Vec<Option<(u16, u8, u8)>> = vec![None; light_ids.len()];
+
+    // Loop
     loop {
-        capture_and_process(&conn, shm_seg, shm_ptr, root, width, height, depth)?;
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        // Capture frame
+        let palette = capture_and_process(&conn, shm_seg, shm_ptr, root, width, height, depth)?;
+        
+        if palette.is_empty() {
+             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+             continue;
+        }
+
+        for (i, light_id) in light_ids.iter().enumerate() {
+            // Distribute colors: Light 0 -> Color 0, Light 1 -> Color 1, etc.
+            // Wrap around if we have more lights than colors.
+            let color = &palette[i % palette.len()];
+            
+            let curr_val = (color.h, color.s, color.v);
+            
+            // Check if THIS specific light needs an update
+            if last_light_colors[i] == Some(curr_val) {
+                 continue;
+            }
+            last_light_colors[i] = Some(curr_val);
+
+            // Update lights
+            // Hue API:
+            // hue: 0 - 65535 (our h is 0-360)
+            // sat: 0 - 254   (our s is 0-100)
+            // bri: 0 - 254   (our v is 0-100)
+            
+            let _hue_val = ((color.h as u32 * 65535) / 360) as u16;
+            let _sat_val = ((color.s as u32 * 254) / 100) as u8;
+            let bri_val = color.v as f32;
+            
+            let (r, g, b) = hsv_to_rgb(color.h, color.s, color.v);
+            let (x, y) = rgb_to_xy(r, g, b);
+                
+            let cmd = CommandLight {
+                on: Some(hueclient::On { on: true }), 
+                dimming: Some(CommandLightDimming {
+                    brightness: bri_val as f32, 
+                }),
+                color: Some(CommandLightColor {
+                    xy: XY { x, y },
+                }),
+                dynamics: None,
+                color_temperature: None,
+            };
+            
+            let bridge = auth_bridge.clone();
+            let id = light_id.clone();
+            // let cmd = cmd.clone(); // cmd implements Copy? No, it has Option fields. But struct might be Clone.
+            // CommandLight usually derives Clone. Let's assume yes or verify.
+            // Wait, CommandLight defined in library. usually Clone.
+            // If not, we construct it inside spawn? No, construct outside.
+            // Actually, `cmd` is created inside the loop iteration, so we can just move it if we only spawn once per iteration.
+            // But we are inside `for (i, light_id)`. We create ONE cmd per light.
+            // So we can move `cmd` into the spawn.
+            
+            tokio::spawn(async move {
+                let e = bridge.set_light_state(&id, &cmd).await;
+                if let Err(e) = e {
+                     // Check debug env var? Or just print sparingly?
+                     // println!("Failed to set light state: {:?}", e);
+                }
+            });
+        }
+        
+        // Wait ~50ms to throttle
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     }
 }
 
+// ... setup_shm ... (same as before)
+
+// ... capture_and_process ...
+// Modified to return Option<ColorStats>
+fn capture_and_process(
+    conn: &impl Connection,
+    shm_seg: ShmSeg,
+    shm_ptr: *const u8,
+    root: Window,
+    width: u16,
+    height: u16,
+    _depth: u8,
+) -> Result<Vec<ColorStats>> {
+    let cookie = conn.shm_get_image(
+        root,
+        0,
+        0,
+        width,
+        height,
+        !0, 
+        ImageFormat::Z_PIXMAP.into(),
+        shm_seg,
+        0,
+    )?;
+    
+    let _reply = cookie.reply().context("Failed to get image")?;
+    
+    let len = (width as usize) * (height as usize) * 4;
+    let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
+    
+    let stats = analyze_colors(data);
+    
+    println!("--- Frame Palette (HSV) ---");
+    // ... printing logic ...
+    for (i, stat) in stats.iter().take(5).enumerate() {
+        let (r, g, b) = hsv_to_rgb(stat.h, stat.s, stat.v);
+        let name = color_name::css::Color::similar([r, g, b]);
+        
+        println!(
+            "#{}: HSV({:3}, {:3}%, {:3}%) ({}) | W: {:.2} | Score: {:.0}",
+            i + 1, stat.h, stat.s, stat.v, name, stat.weight, stat.final_score
+        );
+    }
+    
+    if let Some(winner) = stats.first() {
+        let (r, g, b) = hsv_to_rgb(winner.h, winner.s, winner.v);
+        let name = color_name::css::Color::similar([r, g, b]);
+        println!("=> Primary: HSV({:3}, {:3}%, {:3}%) ({})", 
+            winner.h, winner.s, winner.v, name);
+        println!("---------------------------");
+    }
+    println!("---------------------------");
+    
+    // Return all discovered stats (candidates) for multi-light assignment
+    Ok(stats)
+}
+
+// ... analyze_colors, rgb_to_hsv, hsv_to_rgb, calculate_weight ... (same as before)
 fn setup_shm(
     conn: &impl Connection,
     size: usize,
@@ -72,82 +237,29 @@ fn setup_shm(
     Ok((shm_id, shm_ptr as *mut u8, shm_seg))
 }
 
-fn capture_and_process(
-    conn: &impl Connection,
-    shm_seg: ShmSeg,
-    shm_ptr: *const u8,
-    root: Window,
-    width: u16,
-    height: u16,
-    _depth: u8,
-) -> Result<()> {
-    let cookie = conn.shm_get_image(
-        root,
-        0,
-        0,
-        width,
-        height,
-        !0, 
-        ImageFormat::Z_PIXMAP.into(),
-        shm_seg,
-        0,
-    )?;
-    
-    let _reply = cookie.reply().context("Failed to get image")?;
-    
-    let len = (width as usize) * (height as usize) * 4;
-    let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
-    
-    let stats = analyze_colors(data);
-    
-    println!("--- Frame Palette (HSV) ---");
-    for (i, stat) in stats.iter().take(5).enumerate() {
-        // Convert back to RGB only for naming and display check
-        let (r, g, b) = hsv_to_rgb(stat.h, stat.s, stat.v);
-        let name = color_name::css::Color::similar([r, g, b]);
-        
-        println!(
-            "#{}: HSV({:3}, {:3}%, {:3}%) ({}) | W: {:.2} | Score: {:.0}",
-            i + 1, stat.h, stat.s, stat.v, name, stat.weight, stat.final_score
-        );
-    }
-    
-    if let Some(winner) = stats.first() {
-        let (r, g, b) = hsv_to_rgb(winner.h, winner.s, winner.v);
-        let name = color_name::css::Color::similar([r, g, b]);
-        println!("=> Primary: HSV({:3}, {:3}%, {:3}%) ({})", 
-            winner.h, winner.s, winner.v, name);
-    }
-    println!("---------------------------");
-    
-    Ok(())
-}
-
 fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
     let mut cluster_counts: HashMap<(u16, u8, u8), u32> = HashMap::new();
     
-    // HSV Quantization Config
-    let h_step = 15; // 360 / 15 = 24 bins
-    let s_step = 5;  // 100 / 5 = 20 bins
-    let v_step = 5;  // 100 / 5 = 20 bins
+    let h_step = 15; 
+    let s_step = 5;  
+    let v_step = 5;  
 
     let step_pixels = 10;
     let stride = 4 * step_pixels;
     
     for chunk in data.chunks_exact(stride) {
         if chunk.len() >= 3 {
-            let b = chunk[0];
-            let g = chunk[1];
-            let r = chunk[2];
-            
-            let (h, s, v) = rgb_to_hsv(r, g, b);
-            
-            // Quantize
-            let qh = (h / h_step) * h_step;
-            let qs = (s / s_step) * s_step;
-            let qv = (v / v_step) * v_step;
-            
-            *cluster_counts.entry((qh, qs, qv)).or_insert(0) += 1;
+             let b = chunk[0];
+             let g = chunk[1];
+             let r = chunk[2];
+             
+             let (h, s, v) = rgb_to_hsv(r, g, b);
+             
+             let qh = (h / h_step) * h_step;
+             let qs = (s / s_step) * s_step;
+             let qv = (v / v_step) * v_step;
+             
+             *cluster_counts.entry((qh, qs, qv)).or_insert(0) += 1;
         }
     }
     
@@ -241,4 +353,25 @@ fn calculate_weight(_h: u16, s: u8, v: u8) -> f32 {
     
     // Base weight 1.0 + bonus up to 20.0
     1.0 + (score * 20.0)
+}
+
+fn rgb_to_xy(r: u8, g: u8, b: u8) -> (f32, f32) {
+    let r = r as f32 / 255.0;
+    let g = g as f32 / 255.0;
+    let b = b as f32 / 255.0;
+
+    let r = if r > 0.04045 { ((r + 0.055) / 1.055).powf(2.4) } else { r / 12.92 };
+    let g = if g > 0.04045 { ((g + 0.055) / 1.055).powf(2.4) } else { g / 12.92 };
+    let b = if b > 0.04045 { ((b + 0.055) / 1.055).powf(2.4) } else { b / 12.92 };
+
+    // Standard sRGB D65 Matrix
+    let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
+    let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
+    let z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041;
+
+    // Standard Wide RGB D65 conversion
+    let x_final = x / (x + y + z);
+    let y_final = y / (x + y + z);
+    
+    if x_final.is_nan() { (0.0, 0.0) } else { (x_final, y_final) }
 }
