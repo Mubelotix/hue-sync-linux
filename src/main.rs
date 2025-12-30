@@ -104,19 +104,19 @@ fn capture_and_process(
     for (i, stat) in stats.iter().take(5).enumerate() {
         // Convert back to RGB only for naming and display check
         let (r, g, b) = hsv_to_rgb(stat.h, stat.s, stat.v);
-        let name = color_name::Color::similar([r, g, b]);
+        let name = color_name::css::Color::similar([r, g, b]);
         
         println!(
-            "#{}: HSV({:3}, {:3}%, {:3}%) - RGB({:3}, {:3}, {:3}) ({}) | W: {:.2} | Score: {:.0}",
-            i + 1, stat.h, stat.s, stat.v, r, g, b, name, stat.weight, stat.final_score
+            "#{}: HSV({:3}, {:3}%, {:3}%) ({}) | W: {:.2} | Score: {:.0}",
+            i + 1, stat.h, stat.s, stat.v, name, stat.weight, stat.final_score
         );
     }
     
     if let Some(winner) = stats.first() {
         let (r, g, b) = hsv_to_rgb(winner.h, winner.s, winner.v);
-        let name = color_name::Color::similar([r, g, b]);
-        println!("=> Primary: HSV({:3}, {:3}%, {:3}%) - RGB({:3}, {:3}, {:3}) ({})", 
-            winner.h, winner.s, winner.v, r, g, b, name);
+        let name = color_name::css::Color::similar([r, g, b]);
+        println!("=> Primary: HSV({:3}, {:3}%, {:3}%) ({})", 
+            winner.h, winner.s, winner.v, name);
     }
     println!("---------------------------");
     
