@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 libc = "0.2"
-x11rb = { version = "0.13", features = ["allow-unsafe-code", "shm"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "shm", "randr"] }
 color-name = "1.1"
 hueclient = "*"
 tokio = { version = "1", features = ["full"] }

@@ -14,10 +14,13 @@ use hueclient::{Bridge, CommandLight, CommandLightColor, CommandLightDimming, XY
 use serde::{Serialize, Deserialize};
 use std::fs;
 
+use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
+
 #[derive(Serialize, Deserialize)]
-struct BridgeConfig {
+struct AppConfig {
     ip: String,
     username: String,
+    monitor_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,35 +35,121 @@ struct ColorStats {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // 1. Hue Setup
+    // 1. Config & X11 Setup (Early Init)
+    let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let depth = screen.root_depth;
     
     // Check for existing config
-    let config_path = "bridge_config.json";
-    let mut auth_bridge: Option<Arc<Bridge>> = None;
-    let mut config: Option<BridgeConfig> = None;
-
-    if let Ok(content) = fs::read_to_string(config_path) {
-        if let Ok(cfg) = serde_json::from_str::<BridgeConfig>(&content) {
-             println!("Found stored configuration for Bridge at {}", cfg.ip);
-             
-             // Try to connect
-             if let Ok(ip_parts) = parse_ip(&cfg.ip) {
-                 let bridge = Bridge::for_ip(ip_parts).with_user(&cfg.username);
-                 
-                 // Verify connection by getting lights
-                 match bridge.get_all_lights().await {
-                     Ok(_) => {
-                         println!("Successfully reconnected using stored credentials.");
-                         auth_bridge = Some(Arc::new(bridge));
-                         config = Some(cfg);
-                     },
-                     Err(e) => {
-                         println!("Stored credentials failed: {:?}", e);
-                         // Fall out to registration
-                     }
+    let config_path = "config.json";
+    let mut config: AppConfig = if let Ok(content) = fs::read_to_string(config_path) {
+        serde_json::from_str(&content).unwrap_or(AppConfig { ip: String::new(), username: String::new(), monitor_index: None })
+    } else {
+        AppConfig { ip: String::new(), username: String::new(), monitor_index: None }
+    };
+    
+    // 2. Monitor Selection (if needed)
+    // Gather monitors
+    let mut crtcs = Vec::new();
+    if conn.extension_information(x11rb::protocol::randr::X11_EXTENSION_NAME)?.is_some() {
+         let resources = conn.randr_get_screen_resources(root)?.reply()?;
+         for &crtc in &resources.crtcs {
+             if let Ok(info) = conn.randr_get_crtc_info(crtc, 0)?.reply() {
+                 if info.width > 0 && info.height > 0 {
+                     crtcs.push(info);
                  }
              }
+         }
+         // Sort left-to-right, top-to-bottom
+         crtcs.sort_by(|a, b| {
+             if a.x != b.x { a.x.cmp(&b.x) } else { a.y.cmp(&b.y) }
+         });
+    }
+
+    if config.monitor_index.is_none() && !crtcs.is_empty() {
+        println!("Multiple monitors detected:");
+        println!("  All: Capture entire desktop (Enter)");
+        for (i, c) in crtcs.iter().enumerate() {
+            println!("  {}: {}x{} at {},{}", i, c.width, c.height, c.x, c.y);
         }
+        
+        print!("Select Monitor [0-{}]: ", crtcs.len() - 1);
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let input = input.trim();
+        
+        if !input.is_empty() {
+             if let Ok(idx) = input.parse::<usize>() {
+                 if idx < crtcs.len() {
+                     config.monitor_index = Some(idx);
+                     // Save immediately (if we have other fields, or partial save?)
+                     // If IP/User are empty, we might be saving partial config, which is fine.
+                     // But wait, if we only have monitor_index, we might lose IP/username if we parsed a default.
+                     // The logic above loads valid config or empty.
+                     // If config was loaded, parsing failures fallback to empty. 
+                     // Assuming config file is valid json or doesn't exist.
+                     
+                     // We should try to save if we have at least partial data.
+                     let json = serde_json::to_string_pretty(&config)?;
+                     fs::write(config_path, json)?;
+                     println!("Monitor preferences saved.");
+                 } else {
+                     println!("Invalid index, defaulting to All.");
+                 }
+             } else {
+                  println!("Invalid input, defaulting to All.");
+             }
+        }
+    }
+
+    // Determine geometry
+    let mut width = screen.width_in_pixels;
+    let mut height = screen.height_in_pixels;
+    let mut x_offset = 0i16;
+    let mut y_offset = 0i16;
+
+    if let Some(idx) = config.monitor_index {
+        if let Some(target) = crtcs.get(idx) {
+             println!("Selected Monitor {}: {}x{} at {},{}", idx, target.width, target.height, target.x, target.y);
+             width = target.width;
+             height = target.height;
+             x_offset = target.x;
+             y_offset = target.y;
+        } else {
+             println!("Monitor index {} out of range, using full screen.", idx);
+        }
+    } else {
+        println!("Using full screen: {}x{}", width, height);
+    }
+
+    if conn
+        .extension_information(x11rb::protocol::shm::X11_EXTENSION_NAME)?
+        .is_none()
+    {
+        anyhow::bail!("X11 SHM extension not available");
+    }
+
+    let size = (width as usize) * (height as usize) * 4;
+    let (_shm_id, shm_ptr, shm_seg) = setup_shm(&conn, size)?;
+
+    // 3. Hue Setup
+    let mut auth_bridge: Option<Arc<Bridge>> = None;
+    
+    // Try stored config
+    if !config.ip.is_empty() && !config.username.is_empty() {
+         if let Ok(ip_parts) = parse_ip(&config.ip) {
+             let bridge = Bridge::for_ip(ip_parts).with_user(&config.username);
+             // Verify
+             match bridge.get_all_lights().await {
+                 Ok(_) => {
+                     println!("Connected to Hue Bridge at {}", config.ip);
+                     auth_bridge = Some(Arc::new(bridge));
+                 },
+                 Err(e) => println!("Stored connection failed: {:?}", e),
+             }
+         }
     }
 
     if auth_bridge.is_none() {
@@ -71,7 +160,6 @@ async fn main() -> Result<()> {
         let ip_str = ip_str.trim().to_string();
         
         let ip_array = parse_ip(&ip_str).context("Invalid IP address")?;
-        
         let bridge = Bridge::for_ip(ip_array);
         
         println!("Please press the link button on the Hue Bridge, then press Enter here.");
@@ -85,19 +173,17 @@ async fn main() -> Result<()> {
         let username = registered.application_key.clone();
         println!("Registered successfully! Key: {}", username);
         
-        // Save config
-        let new_config = BridgeConfig {
-            ip: ip_str,
-            username: username,
-        };
-        let json = serde_json::to_string_pretty(&new_config)?;
+        // Update & Save Config
+        config.ip = ip_str;
+        config.username = username;
+        let json = serde_json::to_string_pretty(&config)?;
         fs::write(config_path, json)?;
         println!("Configuration saved to {}", config_path);
         
         auth_bridge = Some(Arc::new(registered));
     }
     
-    let auth_bridge = auth_bridge.unwrap(); // Safe
+    let auth_bridge = auth_bridge.unwrap(); 
         
     println!("Finding lights...");
     let lights = auth_bridge.get_all_lights().await
@@ -106,27 +192,6 @@ async fn main() -> Result<()> {
     println!("Found {} lights. Starting sync...", lights.len());
     let light_ids: Vec<String> = lights.into_iter().map(|l| l.id).collect();
 
-    // 2. X11 Setup
-    let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
-    let screen = &conn.setup().roots[screen_num];
-    let root = screen.root;
-    let width = screen.width_in_pixels;
-    let height = screen.height_in_pixels;
-    let _visual = screen.root_visual;
-    let depth = screen.root_depth;
-
-    println!("Screen: {}x{} (depth: {})", width, height, depth);
-
-    if conn
-        .extension_information(x11rb::protocol::shm::X11_EXTENSION_NAME)?
-        .is_none()
-    {
-        anyhow::bail!("X11 SHM extension not available");
-    }
-
-    let size = (width as usize) * (height as usize) * 4;
-    let (_shm_id, shm_ptr, shm_seg) = setup_shm(&conn, size)?;
-
     println!("SHM initialized. Starting capture loop...");
 
     let mut last_light_colors: Vec<Option<(u16, u8, u8)>> = vec![None; light_ids.len()];
@@ -134,7 +199,7 @@ async fn main() -> Result<()> {
     // Loop
     loop {
         // Capture frame
-        let palette = capture_and_process(&conn, shm_seg, shm_ptr, root, width, height, depth)?;
+        let palette = capture_and_process(&conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth)?;
         
         if palette.is_empty() {
              tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -212,14 +277,16 @@ fn capture_and_process(
     shm_seg: ShmSeg,
     shm_ptr: *const u8,
     root: Window,
+    x: i16,
+    y: i16,
     width: u16,
     height: u16,
     _depth: u8,
 ) -> Result<Vec<ColorStats>> {
     let cookie = conn.shm_get_image(
         root,
-        0,
-        0,
+        x,
+        y,
         width,
         height,
         !0, 
