@@ -6,7 +6,7 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shm::{ConnectionExt as ShmConnectionExt, Seg as ShmSeg};
 use x11rb::protocol::xproto::{ImageFormat, Window};
 use std::sync::Arc;
-use hueclient::{Bridge, CommandLight, CommandLightColor, CommandLightDimming, XY};
+use hueclient::{Bridge, CommandLight};
 // If hueclient::Bridge is top level, I will adjust. User said hueclient::Bridge::for_ip.
 
 
@@ -300,17 +300,11 @@ async fn main() -> Result<()> {
                 let (r, g, b) = hsv_to_rgb(color.h, color.s, color.v);
                 let (x, y) = rgb_to_xy(r, g, b);
                     
-                let cmd = CommandLight {
-                    on: Some(hueclient::On { on: true }), 
-                    dimming: Some(CommandLightDimming {
-                        brightness: bri_val as f32, 
-                    }),
-                    color: Some(CommandLightColor {
-                        xy: XY { x, y },
-                    }),
-                    dynamics: None,
-                    color_temperature: None,
-                };
+                let cmd = CommandLight::default()
+                    .on()
+                    .with_brightness(bri_val as f32)
+                    .with_xy(x, y)
+                    .with_transition_time(100);
                 
                 let bridge = auth_bridge.clone();
                 let id = light_id.clone();
