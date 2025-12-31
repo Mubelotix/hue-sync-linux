@@ -27,14 +27,12 @@ struct AppConfig {
 
 fn default_stability() -> f32 { 1.0 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ColorStats {
-    l: f32,
-    a: f32,
-    b: f32,
+    r: u8,
+    g: u8,
+    b: u8,
     count: u32,
-    weight: f32,
-    final_score: f32,
 }
 
 #[tokio::main]
@@ -198,17 +196,13 @@ async fn main() -> Result<()> {
 
     println!("SHM initialized. Starting capture loop...");
 
-    let mut last_light_colors: Vec<Option<(f32, f32, f32)>> = vec![None; light_ids.len()];
+    let mut last_light_colors: Vec<Option<(u8, u8, u8)>> = vec![None; light_ids.len()];
 
     // Loop
     loop {
-        // Create list of previously active colors for stability bonus
-        let previous_colors: Vec<(f32, f32, f32)> = last_light_colors.iter().filter_map(|&c| c).collect();
-
         // Capture frame
         let palette = capture_and_process(
-            &conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth, 
-            &previous_colors, config.stability_bonus
+            &conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth
         )?;
         
         if palette.is_empty() {
@@ -216,11 +210,10 @@ async fn main() -> Result<()> {
              continue;
         }
 
-        // Only consider top N candidates for assignment to avoid sticking to noise
+        // Only consider top N candidates
         let palette: Vec<ColorStats> = palette.into_iter().take(8).collect();
 
-        // 1. Prepare candidates (Top N, where N = number of lights)
-        // Ensure we have exactly enough candidates (cycle if needed)
+        // 1. Prepare candidates
         let mut candidates: Vec<ColorStats> = palette.iter().take(light_ids.len()).cloned().collect();
         if !palette.is_empty() && candidates.len() < light_ids.len() {
              let mut i = 0;
@@ -237,9 +230,8 @@ async fn main() -> Result<()> {
         for (l_idx, prev_color) in last_light_colors.iter().enumerate() {
             for (c_idx, cand) in candidates.iter().enumerate() {
                 let dist = if let Some(prev) = prev_color {
-                    color_dist(*prev, (cand.l, cand.a, cand.b))
+                    color_dist_rgb(*prev, (cand.r, cand.g, cand.b))
                 } else {
-                     // No history = low priority
                      f32::MAX 
                 };
                 edges.push(Edge { light_idx: l_idx, cand_idx: c_idx, dist });
@@ -261,14 +253,13 @@ async fn main() -> Result<()> {
             }
         }
         
-        // Safety fallback (assign any unused to any unassigned)
+        // Safety fallback
         for i in 0..light_ids.len() {
             if new_assignments[i].is_none() {
                  if let Some(c_idx) = used_candidates.iter().position(|&used| !used) {
                      new_assignments[i] = Some(candidates[c_idx]);
                      used_candidates[c_idx] = true;
                  } else {
-                     // Reuse first candidate
                       if let Some(first) = candidates.first() {
                            new_assignments[i] = Some(*first);
                       }
@@ -278,34 +269,29 @@ async fn main() -> Result<()> {
 
         for (i, light_id) in light_ids.iter().enumerate() {
             if let Some(color) = new_assignments[i] {
-                let curr_val = (color.l, color.a, color.b);
+                let curr_val = (color.r, color.g, color.b);
                 
                 // Compare with last state
                 if let Some(last) = last_light_colors[i] {
-                    // Check if change is significant enough to send update (Delta E ~ 5.0)
-                    if color_dist(last, curr_val) < 5.0 {
+                    // Check if change is significant enough (Distance ~10 in RGB)
+                    if color_dist_rgb(last, curr_val) < 10.0 {
                          continue;
                     }
                 }
                 last_light_colors[i] = Some(curr_val);
     
-                // Convert LAB to XYZ then to xy for Hue
-                let (x_val, y_val, z_val) = lab_to_xyz(color.l, color.a, color.b);
-                let sum = x_val + y_val + z_val;
-                let (x, y) = if sum == 0.0 {
-                     (0.3127, 0.3290)
-                } else {
-                     (x_val / sum, y_val / sum)
-                };
+                // Convert RGB to xy directly
+                let (x, y) = rgb_to_xy(color.r, color.g, color.b);
 
-                // Brightness: L (0-100) -> 0-100 for this API/Bridge version
-                let bri_val = color.l.clamp(0.0, 100.0);
+                // Brightness: Max(RGB) mapped to 0-100
+                let max_c = color.r.max(color.g).max(color.b) as f32;
+                let bri_val = (max_c / 255.0 * 100.0).clamp(0.0, 100.0);
                     
                 let cmd = CommandLight::default()
                     .on()
                     .with_brightness(bri_val)
                     .with_xy(x, y)
-                    .with_transition_time(1); // 1 = 100ms
+                    .with_transition_time(100); // 100ms for smoother transitions
                 
                 let bridge = auth_bridge.clone();
                 let id = light_id.clone();
@@ -314,7 +300,7 @@ async fn main() -> Result<()> {
                 tokio::spawn(async move {
                     match bridge.set_light_state(&id, &cmd).await {
                         Ok(_) => {
-                             println!("Sent to #{}: xy({:.3}, {:.3}) bri({})", i_copy, x, y, bri_val);
+                             // println!("Sent to #{}: xy({:.3}, {:.3}) bri({})", i_copy, x, y, bri_val);
                         },
                         Err(e) => {
                              eprintln!("Error sending to #{}: {:?}", i_copy, e);
@@ -343,8 +329,6 @@ fn capture_and_process(
     width: u16,
     height: u16,
     _depth: u8,
-    previous_colors: &[(f32, f32, f32)],
-    stability_bonus: f32,
 ) -> Result<Vec<ColorStats>> {
     let cookie = conn.shm_get_image(
         root,
@@ -363,16 +347,15 @@ fn capture_and_process(
     let len = (width as usize) * (height as usize) * 4;
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
     
-    let stats = analyze_colors(data, previous_colors, stability_bonus);
+    let stats = analyze_colors(data);
     
-    println!("--- Frame Palette (LAB) ---");
+    println!("--- Frame Palette (RGB) ---");
     for (i, stat) in stats.iter().take(5).enumerate() {
-        let (r, g, b) = lab_to_rgb(stat.l, stat.a, stat.b);
-        let name = color_name::css::Color::similar([r, g, b]);
+        let name = color_name::css::Color::similar([stat.r, stat.g, stat.b]);
         
         println!(
-            "#{}: LAB({:.1}, {:.1}, {:.1}) ({}) | W: {:.2} | Score: {:.0}",
-            i + 1, stat.l, stat.a, stat.b, name, stat.weight, stat.final_score
+            "#{}: RGB({}, {}, {}) ({}) | Count: {}",
+            i + 1, stat.r, stat.g, stat.b, name, stat.count
         );
     }
     
@@ -410,14 +393,10 @@ fn setup_shm(
     Ok((shm_id, shm_ptr as *mut u8, shm_seg))
 }
 
-fn analyze_colors(data: &[u8], previous_colors: &[(f32, f32, f32)], bonus: f32) -> Vec<ColorStats> {
-    let mut cluster_counts: HashMap<(i32, i32, i32), u32> = HashMap::new();
+fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
+    let mut groups: HashMap<String, (u64, u64, u64, u32)> = HashMap::new();
     
-    let l_step = 10.0; 
-    let a_step = 10.0;  
-    let b_step = 10.0;  
-
-    let step_pixels = 10;
+    let step_pixels = 5; 
     let stride = 4 * step_pixels;
     
     for chunk in data.chunks_exact(stride) {
@@ -426,77 +405,48 @@ fn analyze_colors(data: &[u8], previous_colors: &[(f32, f32, f32)], bonus: f32) 
              let g = chunk[1];
              let r = chunk[2];
              
-             let (l, a_val, b_val) = rgb_to_lab(r, g, b);
+             let name = color_name::css::Color::similar([r, g, b]);
              
-             let ql = (l / l_step).round() as i32;
-             let qa = (a_val / a_step).round() as i32;
-             let qb = (b_val / b_step).round() as i32;
-             
-             *cluster_counts.entry((ql, qa, qb)).or_insert(0) += 1;
+             let entry = groups.entry(name).or_insert((0, 0, 0, 0));
+             entry.0 += r as u64;
+             entry.1 += g as u64;
+             entry.2 += b as u64;
+             entry.3 += 1;
         }
     }
     
-    let mut candidates: Vec<ColorStats> = cluster_counts
-        .into_iter()
-        .map(|((ql, qa, qb), count)| {
-            let l = ql as f32 * l_step;
-            let a = qa as f32 * a_step;
-            let b = qb as f32 * b_step;
-
-            let mut weight = calculate_weight(l, a, b);
-            
-            // Apply stability bonus if this color was present previously
-            // Only strictly valid colors get the bonus
-            if weight > 0.1 {
-                if previous_colors.iter().any(|&prev| color_dist(prev, (l, a, b)) < 10.0) {
-                    weight += bonus;
-                }
-            }
-
-            ColorStats {
-                l, a, b,
-                count,
-                weight,
-                final_score: (count as f32) * weight,
-            }
-        })
-        .collect();
+    let mut candidates: Vec<ColorStats> = groups.into_iter().map(|(name, (sr, sg, sb, count))| {
+        let avg_r = (sr / count as u64) as u8;
+        let avg_g = (sg / count as u64) as u8;
+        let avg_b = (sb / count as u64) as u8;
         
-    candidates.sort_by(|a, b| b.final_score.partial_cmp(&a.final_score).unwrap_or(std::cmp::Ordering::Equal));
-    
-    // Diversity filter: Remove candidates that are too similar to higher-ranked ones
-    let mut distinct_candidates = Vec::new();
-    for cand in candidates {
-        let is_distinct = distinct_candidates.iter().all(|&existing: &ColorStats| {
-            color_dist((cand.l, cand.a, cand.b), (existing.l, existing.a, existing.b)) > 15.0
-        });
-        
-        if is_distinct {
-            distinct_candidates.push(cand);
+        let mut final_count = count;
+        if name.to_lowercase().contains("black") {
+            final_count /= 10;
         }
-    }
+
+        ColorStats {
+            r: avg_r,
+            g: avg_g,
+            b: avg_b,
+            count: final_count as u32,
+        }
+    })
+    .collect();
+        
+    candidates.sort_by(|a, b| b.count.cmp(&a.count));
     
-    distinct_candidates
+    candidates
 }
 
-fn color_dist(c1: (f32, f32, f32), c2: (f32, f32, f32)) -> f32 {
-    let (l1, a1, b1) = c1;
-    let (l2, a2, b2) = c2;
-    ((l1-l2).powi(2) + (a1-a2).powi(2) + (b1-b2).powi(2)).sqrt()
-}
-
-fn rgb_to_lab(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let (x, y, z) = rgb_to_xyz(r, g, b);
-    xyz_to_lab(x, y, z)
-}
-
-fn lab_to_rgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
-    let (x, y, z) = lab_to_xyz(l, a, b);
-    xyz_to_rgb(x, y, z)
+fn color_dist_rgb(c1: (u8, u8, u8), c2: (u8, u8, u8)) -> f32 {
+    let (r1, g1, b1) = (c1.0 as f32, c1.1 as f32, c1.2 as f32);
+    let (r2, g2, b2) = (c2.0 as f32, c2.1 as f32, c2.2 as f32);
+    ((r1-r2).powi(2) + (g1-g2).powi(2) + (b1-b2).powi(2)).sqrt()
 }
 
 #[allow(non_snake_case)]
-fn rgb_to_xyz(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+fn rgb_to_xy(r: u8, g: u8, b: u8) -> (f32, f32) {
     let r = r as f32 / 255.0;
     let g = g as f32 / 255.0;
     let b = b as f32 / 255.0;
@@ -509,101 +459,12 @@ fn rgb_to_xyz(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
     let z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041;
     
-    (x, y, z)
-}
-
-#[allow(non_snake_case)]
-fn xyz_to_rgb(x: f32, y: f32, z: f32) -> (u8, u8, u8) {
-    let r = x * 3.2404542 - y * 1.5371385 - z * 0.4985314;
-    let g = -x * 0.9692660 + y * 1.8760108 + z * 0.0415560;
-    let b = x * 0.0556434 - y * 0.2040259 + z * 1.0572252;
-    
-    fn gamma(c: f32) -> f32 {
-        if c <= 0.0031308 {
-            12.92 * c
-        } else {
-            1.055 * c.powf(1.0/2.4) - 0.055
-        }
+    let sum = x + y + z;
+    if sum == 0.0 {
+        return (0.3127, 0.3290);
     }
-    
-    let r = gamma(r).clamp(0.0, 1.0);
-    let g = gamma(g).clamp(0.0, 1.0);
-    let b = gamma(b).clamp(0.0, 1.0);
-    
-    (
-        (r * 255.0).round() as u8,
-        (g * 255.0).round() as u8,
-        (b * 255.0).round() as u8
-    )
-}
 
-#[allow(non_snake_case)]
-fn xyz_to_lab(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
-    let xn = 0.95047;
-    let yn = 1.00000;
-    let zn = 1.08883;
-
-    let fx = lab_f(x / xn);
-    let fy = lab_f(y / yn);
-    let fz = lab_f(z / zn);
-
-    let l = 116.0 * fy - 16.0;
-    let a = 500.0 * (fx - fy);
-    let b = 200.0 * (fy - fz);
-
-    (l, a, b)
-}
-
-#[allow(non_snake_case)]
-fn lab_to_xyz(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
-    let xn = 0.95047;
-    let yn = 1.00000;
-    let zn = 1.08883;
-    
-    let fy = (l + 16.0) / 116.0;
-    let fx = a / 500.0 + fy;
-    let fz = fy - b / 200.0;
-    
-    let x = xn * lab_f_inv(fx);
-    let y = yn * lab_f_inv(fy);
-    let z = zn * lab_f_inv(fz);
-    
-    (x, y, z)
-}
-
-fn lab_f(t: f32) -> f32 {
-    let delta = 6.0 / 29.0;
-    if t > delta * delta * delta {
-        t.powf(1.0 / 3.0)
-    } else {
-        (t / (3.0 * delta * delta)) + (4.0 / 29.0)
-    }
-}
-
-fn lab_f_inv(t: f32) -> f32 {
-    let delta = 6.0 / 29.0;
-    if t > delta {
-        t * t * t
-    } else {
-        3.0 * delta * delta * (t - 4.0 / 29.0)
-    }
-}
-
-fn calculate_weight(l: f32, a: f32, b: f32) -> f32 {
-    // Penalize very dark
-    if l < 10.0 { return 0.0001; }
-    
-    // Penalize low chroma (gray)
-    let chroma = (a*a + b*b).sqrt();
-    if chroma < 10.0 { return 0.0001; }
-    
-    // Favor high chroma, decent lightness
-    let c_norm = chroma / 128.0; // Max theoretical chroma is higher but 128 is "saturated"
-    let l_norm = l / 100.0;
-    
-    let score = c_norm.powf(2.0) * l_norm;
-    
-    1.0 + (score * 20.0)
+    (x / sum, y / sum)
 }
 
 fn parse_ip(ip_str: &str) -> Result<[u8; 4]> {
