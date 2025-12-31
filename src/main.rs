@@ -287,11 +287,26 @@ async fn main() -> Result<()> {
                 let max_c = color.r.max(color.g).max(color.b) as f32;
                 let bri_val = (max_c / 255.0 * 100.0).clamp(0.0, 100.0);
                     
+                // Dynamic transition time
+                // If colors are close (small change), move slowly (smooth).
+                // If colors are far (drastic change), move fast.
+                let dist = if let Some(last) = last_light_colors[i] {
+                    color_dist_rgb(last, curr_val)
+                } else {
+                    100.0
+                };
+                
+                let transition_time = if dist < 40.0 {
+                    500 // 500ms (Smooth)
+                } else {
+                    100 // 100ms (Fast)
+                };
+
                 let cmd = CommandLight::default()
                     .on()
                     .with_brightness(bri_val)
                     .with_xy(x, y)
-                    .with_transition_time(100); // 100ms for smoother transitions
+                    .with_transition_time(transition_time);
                 
                 let bridge = auth_bridge.clone();
                 let id = light_id.clone();
