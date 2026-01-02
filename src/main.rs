@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use color_name::css::Color;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::io::{self, Write};
@@ -13,8 +14,13 @@ use hueclient::{Bridge, CommandLight};
 
 use serde::{Serialize, Deserialize};
 use std::fs;
+use std::time::Instant;
 
 use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
+
+use crate::color::ColorHackTrait;
+
+mod color;
 
 #[derive(Serialize, Deserialize)]
 struct AppConfig {
@@ -36,10 +42,10 @@ struct ColorStats {
     score: f32, // Weighted count
 }
 
-type FrameSignature = HashMap<String, f32>;
+type FrameSignature = HashMap<&'static str, f32>;
 
 fn diff_signatures(sig1: &FrameSignature, sig2: &FrameSignature) -> f32 {
-    let mut keys: HashSet<&String> = HashSet::new();
+    let mut keys: HashSet<&'static str> = HashSet::new();
     for k in sig1.keys() { keys.insert(k); }
     for k in sig2.keys() { keys.insert(k); }
 
@@ -218,7 +224,8 @@ async fn main() -> Result<()> {
 
     // Loop
     loop {
-        // Capture frame
+        let loop_start = Instant::now();
+        // Capture
         let (palette, is_cut) = match capture_and_process(
             &conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth, &mut last_signature
         ) {
@@ -240,6 +247,7 @@ async fn main() -> Result<()> {
              continue;
         }
 
+        let t1 = Instant::now();
         // Only consider top N candidates
         let palette: Vec<ColorStats> = palette.into_iter().take(8).collect();
 
@@ -296,6 +304,10 @@ async fn main() -> Result<()> {
                  }
             }
         }
+
+        let t_match = t1.elapsed();
+
+        let t2 = Instant::now();
 
         for (i, light_id) in light_ids.iter().enumerate() {
             if let Some(color) = new_assignments[i] {
@@ -357,6 +369,14 @@ async fn main() -> Result<()> {
             }
         }
         
+        let t_send = t2.elapsed();
+        
+        println!("[Perf] Match: {:.1}ms | Send: {:.1}ms | Total Loop: {:.1}ms", 
+            t_match.as_secs_f64() * 1000.0,
+            t_send.as_secs_f64() * 1000.0,
+            loop_start.elapsed().as_secs_f64() * 1000.0
+        );
+        
         // Wait ~150ms to throttle (Hue Bridge limit is ~10-20 cmds/sec total, safe is ~5-10)
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
     }
@@ -378,6 +398,7 @@ fn capture_and_process(
     _depth: u8,
     last_signature: &mut Option<FrameSignature>,
 ) -> Result<(Vec<ColorStats>, bool)> {
+    let start = Instant::now();
     let cookie = conn.shm_get_image(
         root,
         x,
@@ -391,11 +412,14 @@ fn capture_and_process(
     )?;
     
     let _reply = cookie.reply().context("Failed to get image")?;
+    let t_capture = start.elapsed();
     
     let len = (width as usize) * (height as usize) * 4;
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
     
+    let t_analysis_start = Instant::now();
     let (stats, current_sig) = analyze_colors(data);
+    let t_analysis = t_analysis_start.elapsed();
     
     // Detect Scene Change
     let mut is_cut = false;
@@ -411,8 +435,13 @@ fn capture_and_process(
     *last_signature = Some(current_sig);
 
     println!("--- Frame Palette (RGB) ---");
+    println!(" [Timing] X11: {:.2}ms | Analysis: {:.2}ms", 
+        t_capture.as_secs_f64() * 1000.0, 
+        t_analysis.as_secs_f64() * 1000.0
+    );
+
     for (i, stat) in stats.iter().take(5).enumerate() {
-        let name = color_name::css::Color::similar([stat.r, stat.g, stat.b]);
+        let name = Color::similar_static([stat.r, stat.g, stat.b]);
         
         println!(
             "#{}: RGB({}, {}, {}) ({}) | Count: {} | Score: {:.0}",
@@ -455,7 +484,9 @@ fn setup_shm(
 }
 
 fn analyze_colors(data: &[u8]) -> (Vec<ColorStats>, FrameSignature) {
-    let mut groups: HashMap<String, (u64, u64, u64, u32)> = HashMap::new();
+    let t_start = Instant::now();
+    let mut groups: HashMap<&'static str, (u64, u64, u64, u32)> = HashMap::new();
+    let mut color_name_cache: HashMap<(u8, u8, u8), &'static str> = HashMap::new();
     let mut total_pixels = 0u32;
     
     let step_pixels = 5; 
@@ -463,30 +494,36 @@ fn analyze_colors(data: &[u8]) -> (Vec<ColorStats>, FrameSignature) {
     
     for chunk in data.chunks_exact(stride) {
         if chunk.len() >= 3 {
-             let b = chunk[0];
-             let g = chunk[1];
-             let r = chunk[2];
+            let b = chunk[0];
+            let g = chunk[1];
+            let r = chunk[2];
              
-             let name = color_name::css::Color::similar([r, g, b]);
+            let name = color_name_cache.entry((r, g, b)).or_insert_with(|| {
+                Color::similar_static([r, g, b])
+            });
              
-             let entry = groups.entry(name).or_insert((0, 0, 0, 0));
-             entry.0 += r as u64;
-             entry.1 += g as u64;
-             entry.2 += b as u64;
-             entry.3 += 1;
-             total_pixels += 1;
+            let entry = groups.entry(name).or_insert((0, 0, 0, 0));
+            entry.0 += r as u64;
+            entry.1 += g as u64;
+            entry.2 += b as u64;
+            entry.3 += 1;
+            total_pixels += 1;
         }
     }
+    let t_grouping = t_start.elapsed();
 
     // Build Signature
+    let t_sig_start = Instant::now();
     let mut signature = FrameSignature::new();
     if total_pixels > 0 {
         for (name, (_, _, _, count)) in &groups {
-            signature.insert(name.clone(), *count as f32 / total_pixels as f32);
+            signature.insert(name, *count as f32 / total_pixels as f32);
         }
     }
+    let t_signature = t_sig_start.elapsed();
     
-    let mut candidates: Vec<ColorStats> = groups.into_iter().map(|(name, (sr, sg, sb, count))| {
+    let t_score_start = Instant::now();
+    let mut candidates: Vec<ColorStats> = groups.into_iter().map(|(_name, (sr, sg, sb, count))| {
         let avg_r = (sr / count as u64) as u8;
         let avg_g = (sg / count as u64) as u8;
         let avg_b = (sb / count as u64) as u8;
@@ -520,8 +557,18 @@ fn analyze_colors(data: &[u8]) -> (Vec<ColorStats>, FrameSignature) {
         }
     })
     .collect();
+    let t_scoring = t_score_start.elapsed();
         
+    let t_sort_start = Instant::now();
     candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let t_sorting = t_sort_start.elapsed();
+    
+    println!("   [Analysis Perf] Group: {:.2}ms | Sig: {:.2}ms | Score: {:.2}ms | Sort: {:.2}ms",
+        t_grouping.as_secs_f64() * 1000.0,
+        t_signature.as_secs_f64() * 1000.0,
+        t_scoring.as_secs_f64() * 1000.0,
+        t_sorting.as_secs_f64() * 1000.0
+    );
     
     (candidates, signature)
 }
