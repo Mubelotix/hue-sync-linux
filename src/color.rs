@@ -52,7 +52,7 @@ impl ColorHackTrait for Color {
             }
             current_closest_keyword
         } else {
-            &c
+            c
         }
     }
 }

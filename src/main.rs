@@ -43,6 +43,14 @@ struct ColorStats {
 
 type FrameSignature = HashMap<&'static str, f32>;
 
+struct CaptureGeometry {
+    root: Window,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
 fn diff_signatures(sig1: &FrameSignature, sig2: &FrameSignature) -> f32 {
     let mut keys: HashSet<&'static str> = HashSet::new();
     for k in sig1.keys() { keys.insert(k); }
@@ -63,7 +71,7 @@ async fn main() -> Result<()> {
     let (conn, screen_num) = x11rb::connect(None).context("Failed to connect to X11")?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
-    let depth = screen.root_depth;
+    let _depth = screen.root_depth;
     
     // Check for existing config
     let config_path = "config.json";
@@ -79,11 +87,10 @@ async fn main() -> Result<()> {
     if conn.extension_information(x11rb::protocol::randr::X11_EXTENSION_NAME)?.is_some() {
          let resources = conn.randr_get_screen_resources(root)?.reply()?;
          for &crtc in &resources.crtcs {
-             if let Ok(info) = conn.randr_get_crtc_info(crtc, 0)?.reply() {
-                 if info.width > 0 && info.height > 0 {
+             if let Ok(info) = conn.randr_get_crtc_info(crtc, 0)?.reply()
+                 && info.width > 0 && info.height > 0 {
                      crtcs.push(info);
                  }
-             }
          }
          // Sort left-to-right, top-to-bottom
          crtcs.sort_by(|a, b| {
@@ -162,8 +169,8 @@ async fn main() -> Result<()> {
     let mut auth_bridge: Option<Arc<Bridge>> = None;
     
     // Try stored config
-    if !config.ip.is_empty() && !config.username.is_empty() {
-         if let Ok(ip_parts) = parse_ip(&config.ip) {
+    if !config.ip.is_empty() && !config.username.is_empty()
+         && let Ok(ip_parts) = parse_ip(&config.ip) {
              let bridge = Bridge::for_ip(ip_parts).with_user(&config.username);
              // Verify
              match bridge.get_all_lights().await {
@@ -174,7 +181,6 @@ async fn main() -> Result<()> {
                  Err(e) => println!("Stored connection failed: {:?}", e),
              }
          }
-    }
 
     if auth_bridge.is_none() {
         print!("Enter Hue Bridge IP: ");
@@ -224,8 +230,9 @@ async fn main() -> Result<()> {
     // Loop
     loop {
         // Capture
+        let geometry = CaptureGeometry { root, x: x_offset, y: y_offset, width, height };
         let (palette, is_cut) = match capture_and_process(
-            &conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth, &mut last_signature
+            &conn, shm_seg, shm_ptr, &geometry, &mut last_signature
         ) {
             Ok(res) => res,
             Err(e) => {
@@ -253,7 +260,7 @@ async fn main() -> Result<()> {
         if !palette.is_empty() && candidates.len() < light_ids.len() {
              let mut i = 0;
              while candidates.len() < light_ids.len() {
-                 candidates.push(palette[i % palette.len()].clone());
+                 candidates.push(palette[i % palette.len()]);
                  i += 1;
              }
         }
@@ -289,16 +296,14 @@ async fn main() -> Result<()> {
         }
         
         // Safety fallback
-        for i in 0..light_ids.len() {
-            if new_assignments[i].is_none() {
-                 if let Some(c_idx) = used_candidates.iter().position(|&used| !used) {
-                     new_assignments[i] = Some(candidates[c_idx]);
-                     used_candidates[c_idx] = true;
-                 } else {
-                      if let Some(first) = candidates.first() {
-                           new_assignments[i] = Some(*first);
-                      }
-                 }
+        for assignment in new_assignments.iter_mut() {
+            if assignment.is_none() {
+                     if let Some(c_idx) = used_candidates.iter().position(|&used| !used) {
+                         *assignment = Some(candidates[c_idx]);
+                         used_candidates[c_idx] = true;
+                     } else if let Some(first) = candidates.first() {
+                          *assignment = Some(*first);
+                     }
             }
         }
 
@@ -376,20 +381,15 @@ fn capture_and_process(
     conn: &impl Connection,
     shm_seg: ShmSeg,
     shm_ptr: *const u8,
-    root: Window,
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-    _depth: u8,
+    geo: &CaptureGeometry,
     last_signature: &mut Option<FrameSignature>,
 ) -> Result<(Vec<ColorStats>, bool)> {
     let cookie = conn.shm_get_image(
-        root,
-        x,
-        y,
-        width,
-        height,
+        geo.root,
+        geo.x,
+        geo.y,
+        geo.width,
+        geo.height,
         !0, 
         ImageFormat::Z_PIXMAP.into(),
         shm_seg,
@@ -398,7 +398,7 @@ fn capture_and_process(
     
     let _reply = cookie.reply().context("Failed to get image")?;
     
-    let len = (width as usize) * (height as usize) * 4;
+    let len = (geo.width as usize) * (geo.height as usize) * 4;
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
     
     let (stats, current_sig) = analyze_colors(data);
@@ -525,7 +525,7 @@ fn analyze_colors(data: &[u8]) -> (Vec<ColorStats>, FrameSignature) {
             r: avg_r,
             g: avg_g,
             b: avg_b,
-            count: count as u32,
+            count,
             score: final_count,
         }
     })
@@ -554,7 +554,7 @@ fn rgb_to_xy(r: u8, g: u8, b: u8) -> (f32, f32) {
 
     let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
     let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
-    let z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041;
+    let z = r * 0.0193339 + g * 0.119_192 + b * 0.9503041;
     
     let sum = x + y + z;
     if sum == 0.0 {
