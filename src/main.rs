@@ -36,6 +36,22 @@ struct ColorStats {
     score: f32, // Weighted count
 }
 
+type FrameSignature = HashMap<String, f32>;
+
+fn diff_signatures(sig1: &FrameSignature, sig2: &FrameSignature) -> f32 {
+    let mut keys: HashSet<&String> = HashSet::new();
+    for k in sig1.keys() { keys.insert(k); }
+    for k in sig2.keys() { keys.insert(k); }
+
+    let mut diff = 0.0;
+    for k in keys {
+        let v1 = sig1.get(k).unwrap_or(&0.0);
+        let v2 = sig2.get(k).unwrap_or(&0.0);
+        diff += (v1 - v2).abs();
+    }
+    diff
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // 1. Config & X11 Setup (Early Init)
@@ -198,13 +214,26 @@ async fn main() -> Result<()> {
     println!("SHM initialized. Starting capture loop...");
 
     let mut last_light_colors: Vec<Option<(u8, u8, u8)>> = vec![None; light_ids.len()];
+    let mut last_signature: Option<FrameSignature> = None;
 
     // Loop
     loop {
         // Capture frame
-        let palette = capture_and_process(
-            &conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth
-        )?;
+        let (palette, is_cut) = match capture_and_process(
+            &conn, shm_seg, shm_ptr, root, x_offset, y_offset, width, height, depth, &mut last_signature
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("Capture failed: {:?}", e);
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+
+        // If scene changed (cut), reset stability (history)
+        if is_cut {
+            last_light_colors.fill(None);
+        }
         
         if palette.is_empty() {
              tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -297,7 +326,9 @@ async fn main() -> Result<()> {
                     100.0
                 };
                 
-                let transition_time = if dist < 40.0 {
+                let transition_time = if is_cut {
+                    0 
+                } else if dist < 40.0 {
                     500 // 500ms (Smooth)
                 } else {
                     100 // 100ms (Fast)
@@ -345,7 +376,8 @@ fn capture_and_process(
     width: u16,
     height: u16,
     _depth: u8,
-) -> Result<Vec<ColorStats>> {
+    last_signature: &mut Option<FrameSignature>,
+) -> Result<(Vec<ColorStats>, bool)> {
     let cookie = conn.shm_get_image(
         root,
         x,
@@ -363,8 +395,21 @@ fn capture_and_process(
     let len = (width as usize) * (height as usize) * 4;
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
     
-    let stats = analyze_colors(data);
+    let (stats, current_sig) = analyze_colors(data);
     
+    // Detect Scene Change
+    let mut is_cut = false;
+    if let Some(last) = last_signature {
+        let diff = diff_signatures(last, &current_sig);
+        // Threshold: 0.5 means ~25% of the screen changed color buckets effectively
+        // Since max diff is 2.0 (complete disjoint), 0.5 is significant but allows some noise.
+        if diff > 0.5 {
+            is_cut = true;
+            println!("!!! SCENE CUT DETECTED (Diff: {:.3}) !!!", diff);
+        }
+    }
+    *last_signature = Some(current_sig);
+
     println!("--- Frame Palette (RGB) ---");
     for (i, stat) in stats.iter().take(5).enumerate() {
         let name = color_name::css::Color::similar([stat.r, stat.g, stat.b]);
@@ -377,7 +422,7 @@ fn capture_and_process(
     
     println!("---------------------------");
     
-    Ok(stats)
+    Ok((stats, is_cut))
 }
 
 // ... analyze_colors, rgb_to_hsv, hsv_to_rgb, calculate_weight ... (same as before)
@@ -409,8 +454,9 @@ fn setup_shm(
     Ok((shm_id, shm_ptr as *mut u8, shm_seg))
 }
 
-fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
+fn analyze_colors(data: &[u8]) -> (Vec<ColorStats>, FrameSignature) {
     let mut groups: HashMap<String, (u64, u64, u64, u32)> = HashMap::new();
+    let mut total_pixels = 0u32;
     
     let step_pixels = 5; 
     let stride = 4 * step_pixels;
@@ -428,6 +474,15 @@ fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
              entry.1 += g as u64;
              entry.2 += b as u64;
              entry.3 += 1;
+             total_pixels += 1;
+        }
+    }
+
+    // Build Signature
+    let mut signature = FrameSignature::new();
+    if total_pixels > 0 {
+        for (name, (_, _, _, count)) in &groups {
+            signature.insert(name.clone(), *count as f32 / total_pixels as f32);
         }
     }
     
@@ -468,7 +523,7 @@ fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
         
     candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     
-    candidates
+    (candidates, signature)
 }
 
 fn color_dist_rgb(c1: (u8, u8, u8), c2: (u8, u8, u8)) -> f32 {
