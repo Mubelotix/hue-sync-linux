@@ -33,6 +33,7 @@ struct ColorStats {
     g: u8,
     b: u8,
     count: u32,
+    score: f32, // Weighted count
 }
 
 #[tokio::main]
@@ -369,8 +370,8 @@ fn capture_and_process(
         let name = color_name::css::Color::similar([stat.r, stat.g, stat.b]);
         
         println!(
-            "#{}: RGB({}, {}, {}) ({}) | Count: {}",
-            i + 1, stat.r, stat.g, stat.b, name, stat.count
+            "#{}: RGB({}, {}, {}) ({}) | Count: {} | Score: {:.0}",
+            i + 1, stat.r, stat.g, stat.b, name, stat.count, stat.score
         );
     }
     
@@ -435,21 +436,37 @@ fn analyze_colors(data: &[u8]) -> Vec<ColorStats> {
         let avg_g = (sg / count as u64) as u8;
         let avg_b = (sb / count as u64) as u8;
         
-        let mut final_count = count;
-        if name.to_lowercase().contains("black") {
-            final_count /= 10;
-        }
+        // Calculate weight based on colorfulness (saturation)
+        let r_f = avg_r as f32;
+        let g_f = avg_g as f32;
+        let b_f = avg_b as f32;
+        
+        let max = r_f.max(g_f).max(b_f);
+        let min = r_f.min(g_f).min(b_f);
+        let delta = max - min; // Crude saturation/chroma proxy
+        
+        // Boost factor: 
+        // If gray (delta low), weight ~ 1.0
+        // If colorful (delta high), weight up to 20.0
+        let saturation_score = delta / 255.0; // 0.0 to 1.0
+        let weight = 1.0 + (saturation_score * saturation_score * 30.0);
+        
+        // Penalize very dark colors
+        let weight = if max < 30.0 { weight * 0.1 } else { weight };
+
+        let final_count = count as f32 * weight;
 
         ColorStats {
             r: avg_r,
             g: avg_g,
             b: avg_b,
-            count: final_count as u32,
+            count: count as u32,
+            score: final_count,
         }
     })
     .collect();
         
-    candidates.sort_by(|a, b| b.count.cmp(&a.count));
+    candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     
     candidates
 }
