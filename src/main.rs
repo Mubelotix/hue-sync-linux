@@ -232,7 +232,7 @@ async fn main() -> Result<()> {
         // Capture
         let geometry = CaptureGeometry { root, x: x_offset, y: y_offset, width, height };
         let (palette, is_cut) = match capture_and_process(
-            &conn, shm_seg, shm_ptr, &geometry, &mut last_signature
+            &conn, shm_seg, shm_ptr, &geometry, &mut last_signature, &last_light_colors, config.stability_bonus
         ) {
             Ok(res) => res,
             Err(e) => {
@@ -383,6 +383,8 @@ fn capture_and_process(
     shm_ptr: *const u8,
     geo: &CaptureGeometry,
     last_signature: &mut Option<FrameSignature>,
+    last_light_colors: &[Option<(u8, u8, u8)>],
+    stability_bonus: f32,
 ) -> Result<(Vec<ColorStats>, bool)> {
     let cookie = conn.shm_get_image(
         geo.root,
@@ -401,7 +403,12 @@ fn capture_and_process(
     let len = (geo.width as usize) * (geo.height as usize) * 4;
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
     
-    let (stats, current_sig) = analyze_colors(data);
+    let last_light_colors_flattened: Vec<(u8, u8, u8)> = last_light_colors
+        .iter()
+        .filter_map(|x| *x)
+        .collect();
+
+    let (stats, current_sig) = analyze_colors(data, &last_light_colors_flattened, stability_bonus);
     
     // Detect Scene Change
     let mut is_cut = false;
@@ -461,7 +468,7 @@ fn setup_shm(
     Ok((shm_id, shm_ptr as *mut u8, shm_seg))
 }
 
-fn analyze_colors(data: &[u8]) -> (Vec<ColorStats>, FrameSignature) {
+fn analyze_colors(data: &[u8], last_colors: &[(u8, u8, u8)], stability_bonus: f32) -> (Vec<ColorStats>, FrameSignature) {
     let mut groups: HashMap<&'static str, (u64, u64, u64, u32)> = HashMap::new();
     let mut color_name_cache: HashMap<(u8, u8, u8), &'static str> = HashMap::new();
     let mut total_pixels = 0u32;
@@ -518,6 +525,16 @@ fn analyze_colors(data: &[u8]) -> (Vec<ColorStats>, FrameSignature) {
         
         // Penalize very dark colors
         let weight = if max < 30.0 { weight * 0.1 } else { weight };
+        
+        // Stability Bonus
+        let mut stability_mult = 1.0;
+        for &prev in last_colors {
+             let dist = color_dist_rgb(prev, (avg_r, avg_g, avg_b));
+             if dist < 20.0 {
+                 stability_mult += stability_bonus;
+             }
+        }
+        let weight = weight * stability_mult;
 
         let final_count = count as f32 * weight;
 
