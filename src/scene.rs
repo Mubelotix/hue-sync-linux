@@ -1,13 +1,10 @@
 use quantette::deps::palette::{FromColor, Hsv, Srgb};
 
 const DETECTION_LONG_EDGE: usize = 320;
-// Match PySceneDetect's ContentDetector: mean absolute HSV change, with no lookahead.
-const CUT_THRESHOLD: f32 = 27.0;
-
 #[derive(Debug, PartialEq)]
-pub(crate) enum SceneChange {
+pub(crate) enum FrameChange {
     Initial,
-    Cut { score: f32 },
+    Compared { score: f32 },
 }
 
 #[derive(Default)]
@@ -22,7 +19,7 @@ impl SceneDetector {
         data: &[u8],
         width: usize,
         height: usize,
-    ) -> Option<SceneChange> {
+    ) -> Option<FrameChange> {
         if width == 0 || height == 0 || width > data.len() / 4 / height {
             return None;
         }
@@ -31,7 +28,7 @@ impl SceneDetector {
         let previous = std::mem::replace(&mut self.previous, current);
         if self.dimensions != (width, height) {
             self.dimensions = (width, height);
-            return Some(SceneChange::Initial);
+            return Some(FrameChange::Initial);
         }
 
         let change: u32 = previous
@@ -43,8 +40,9 @@ impl SceneDetector {
                     + u32::from(a[2].abs_diff(b[2]))
             })
             .sum();
+        // Match PySceneDetect's ContentDetector: mean absolute HSV change.
         let score = change as f32 / (3 * self.previous.len()) as f32;
-        (score >= CUT_THRESHOLD).then_some(SceneChange::Cut { score })
+        Some(FrameChange::Compared { score })
     }
 }
 
@@ -99,14 +97,20 @@ mod tests {
         let blue_then_red = [255, 0, 0, 0, 0, 0, 255, 0];
         assert_eq!(
             detector.update(&red_then_blue, 2, 1),
-            Some(SceneChange::Initial)
+            Some(FrameChange::Initial)
         );
-        assert_eq!(detector.update(&red_then_blue, 2, 1), None);
+        assert_eq!(
+            detector.update(&red_then_blue, 2, 1),
+            Some(FrameChange::Compared { score: 0.0 })
+        );
         assert_eq!(
             detector.update(&blue_then_red, 2, 1),
-            Some(SceneChange::Cut { score: 40.0 })
+            Some(FrameChange::Compared { score: 40.0 })
         );
-        assert_eq!(detector.update(&blue_then_red, 2, 1), None);
+        assert_eq!(
+            detector.update(&blue_then_red, 2, 1),
+            Some(FrameChange::Compared { score: 0.0 })
+        );
     }
 
     #[test]
@@ -114,8 +118,11 @@ mod tests {
         let mut detector = SceneDetector::default();
         let frame = [20, 40, 100, 0];
         assert_eq!(detector.update(&frame[..3], 1, 1), None);
-        assert_eq!(detector.update(&frame, 1, 1), Some(SceneChange::Initial));
+        assert_eq!(detector.update(&frame, 1, 1), Some(FrameChange::Initial));
         assert_eq!(detector.update(&frame[..3], 1, 1), None);
-        assert_eq!(detector.update(&[21, 41, 101, 0], 1, 1), None);
+        let Some(FrameChange::Compared { score }) = detector.update(&[21, 41, 101, 0], 1, 1) else {
+            panic!("Expected a comparison with the last valid frame");
+        };
+        assert!(score < 2.0);
     }
 }

@@ -19,7 +19,7 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
     {
         var source = new FileInfo(path);
         // Change the cache version when the analysis or timeline format changes.
-        var key = JsonSerializer.SerializeToUtf8Bytes(new { Version = 1, source.FullName, source.Length, source.LastWriteTimeUtc, streamIndex });
+        var key = JsonSerializer.SerializeToUtf8Bytes(new { Version = 2, source.FullName, source.Length, source.LastWriteTimeUtc, streamIndex });
         var directory = Path.Combine(paths.CachePath, "hue-sync");
         var cachePath = Path.Combine(directory, Convert.ToHexString(SHA256.HashData(key)) + ".json");
         if (File.Exists(cachePath))

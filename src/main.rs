@@ -16,7 +16,7 @@ use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
 use crate::color::ColorHackTrait;
 use crate::home_assistant::HomeAssistant;
 use crate::palette::{ColorStats, extract_palette};
-use crate::scene::{SceneChange, SceneDetector};
+use crate::scene::{FrameChange, SceneDetector};
 
 mod color;
 mod home_assistant;
@@ -266,12 +266,14 @@ fn capture_and_process(
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
     let width = usize::from(geo.width);
     let height = usize::from(geo.height);
-    let Some(change) = detector.update(data, width, height) else {
-        return Ok(None);
-    };
-    match change {
-        SceneChange::Initial => println!("--- Initial scene palette ---"),
-        SceneChange::Cut { score } => println!("--- Scene cut (score: {score:.1}) ---"),
+    // Live capture has no complete timeline to rank, so use a fixed cutoff.
+    const LIVE_CUT_THRESHOLD: f32 = 27.0;
+    match detector.update(data, width, height) {
+        Some(FrameChange::Initial) => println!("--- Initial scene palette ---"),
+        Some(FrameChange::Compared { score }) if score >= LIVE_CUT_THRESHOLD => {
+            println!("--- Scene cut (score: {score:.1}) ---");
+        }
+        _ => return Ok(None),
     }
 
     let stats = extract_palette(data, width, height);
