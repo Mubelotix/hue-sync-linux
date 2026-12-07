@@ -1,47 +1,38 @@
 use anyhow::{Context, Result};
 use color_name::css::Color;
-use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::io::{self, Write};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shm::{ConnectionExt as ShmConnectionExt, Seg as ShmSeg};
 use x11rb::protocol::xproto::{ImageFormat, Window};
 use std::sync::Arc;
+use std::time::Duration;
 use hueclient::{Bridge, CommandLight};
-// If hueclient::Bridge is top level, I will adjust. User said hueclient::Bridge::for_ip.
-
-
-
 use serde::{Serialize, Deserialize};
 use std::fs;
+use tokio::sync::watch;
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
 
 use crate::color::ColorHackTrait;
+use crate::palette::{ColorStats, extract_palette};
+use crate::scene::{SceneChange, SceneDetector};
 
 mod color;
+mod palette;
+mod scene;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct AppConfig {
     ip: String,
     username: String,
     monitor_index: Option<usize>,
-    #[serde(default = "default_stability")]
-    stability_bonus: f32,
 }
 
-fn default_stability() -> f32 { 1.0 }
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ColorStats {
-    r: u8,
-    g: u8,
-    b: u8,
-    count: u32,
-    score: f32, // Weighted count
-}
-
-type FrameSignature = HashMap<&'static str, f32>;
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(150);
+const HUE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const HUE_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct CaptureGeometry {
     root: Window,
@@ -49,20 +40,6 @@ struct CaptureGeometry {
     y: i16,
     width: u16,
     height: u16,
-}
-
-fn diff_signatures(sig1: &FrameSignature, sig2: &FrameSignature) -> f32 {
-    let mut keys: HashSet<&'static str> = HashSet::new();
-    for k in sig1.keys() { keys.insert(k); }
-    for k in sig2.keys() { keys.insert(k); }
-
-    let mut diff = 0.0;
-    for k in keys {
-        let v1 = sig1.get(k).unwrap_or(&0.0);
-        let v2 = sig2.get(k).unwrap_or(&0.0);
-        diff += (v1 - v2).abs();
-    }
-    diff
 }
 
 #[tokio::main]
@@ -75,11 +52,10 @@ async fn main() -> Result<()> {
     
     // Check for existing config
     let config_path = "config.json";
-    let mut config: AppConfig = if let Ok(content) = fs::read_to_string(config_path) {
-        serde_json::from_str(&content).unwrap_or(AppConfig { ip: String::new(), username: String::new(), monitor_index: None, stability_bonus: 1.0 })
-    } else {
-        AppConfig { ip: String::new(), username: String::new(), monitor_index: None, stability_bonus: 1.0 }
-    };
+    let mut config: AppConfig = fs::read_to_string(config_path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default();
     
     // 2. Monitor Selection (if needed)
     // Gather monitors
@@ -220,172 +196,98 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to get lights: {:?}", e))?;
         
     println!("Found {} lights. Starting sync...", lights.len());
-    let light_ids: Vec<String> = lights.into_iter().map(|l| l.id).collect();
+    let (scene_palette, updates) = watch::channel(Vec::new());
+    for (index, light) in lights.into_iter().enumerate() {
+        tokio::spawn(sync_light(
+            auth_bridge.clone(),
+            light.id,
+            index,
+            updates.clone(),
+        ));
+    }
 
-    println!("SHM initialized. Starting capture loop...");
-
-    let mut last_light_colors: Vec<Option<(u8, u8, u8)>> = vec![None; light_ids.len()];
-    let mut last_signature: Option<FrameSignature> = None;
-
-    // Loop
+    let geometry = CaptureGeometry {
+        root,
+        x: x_offset,
+        y: y_offset,
+        width,
+        height,
+    };
+    let mut detector = SceneDetector::default();
+    let mut capture_clock = interval(CAPTURE_INTERVAL);
+    capture_clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        // Capture
-        let geometry = CaptureGeometry { root, x: x_offset, y: y_offset, width, height };
-        let (palette, is_cut) = match capture_and_process(
-            &conn, shm_seg, shm_ptr, &geometry, &mut last_signature, &last_light_colors, config.stability_bonus
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                eprintln!("Capture failed: {:?}", e);
-                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-                continue;
+        capture_clock.tick().await;
+        match capture_and_process(&conn, shm_seg, shm_ptr, &geometry, &mut detector) {
+            Ok(Some(palette)) => {
+                scene_palette.send_replace(palette);
             }
-        };
-
-        // If scene changed (cut), reset stability (history)
-        if is_cut {
-            last_light_colors.fill(None);
+            Ok(None) => {}
+            Err(error) => eprintln!("Capture failed: {error:#}"),
         }
-        
-        if palette.is_empty() {
-             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-             continue;
-        }
-
-        // Only consider top N candidates
-        let palette: Vec<ColorStats> = palette.into_iter().take(8).collect();
-
-        // 1. Prepare candidates
-        let mut candidates: Vec<ColorStats> = palette.iter().take(light_ids.len()).cloned().collect();
-        if !palette.is_empty() && candidates.len() < light_ids.len() {
-             let mut i = 0;
-             while candidates.len() < light_ids.len() {
-                 candidates.push(palette[i % palette.len()]);
-                 i += 1;
-             }
-        }
-
-        // 2. Calculate Costs (Edges)
-        struct Edge { light_idx: usize, cand_idx: usize, dist: f32 }
-        let mut edges = Vec::with_capacity(light_ids.len() * candidates.len());
-
-        for (l_idx, prev_color) in last_light_colors.iter().enumerate() {
-            for (c_idx, cand) in candidates.iter().enumerate() {
-                let dist = if let Some(prev) = prev_color {
-                    color_dist_rgb(*prev, (cand.r, cand.g, cand.b))
-                } else {
-                     f32::MAX 
-                };
-                edges.push(Edge { light_idx: l_idx, cand_idx: c_idx, dist });
-            }
-        }
-
-        // 3. Greedy Match
-        edges.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut new_assignments = vec![None; light_ids.len()];
-        let mut used_candidates = vec![false; candidates.len()];
-        let mut assigned_lights = vec![false; light_ids.len()];
-
-        for edge in edges {
-            if !assigned_lights[edge.light_idx] && !used_candidates[edge.cand_idx] {
-                new_assignments[edge.light_idx] = Some(candidates[edge.cand_idx]);
-                assigned_lights[edge.light_idx] = true;
-                used_candidates[edge.cand_idx] = true;
-            }
-        }
-        
-        // Safety fallback
-        for assignment in new_assignments.iter_mut() {
-            if assignment.is_none() {
-                     if let Some(c_idx) = used_candidates.iter().position(|&used| !used) {
-                         *assignment = Some(candidates[c_idx]);
-                         used_candidates[c_idx] = true;
-                     } else if let Some(first) = candidates.first() {
-                          *assignment = Some(*first);
-                     }
-            }
-        }
-
-        for (i, light_id) in light_ids.iter().enumerate() {
-            if let Some(color) = new_assignments[i] {
-                let curr_val = (color.r, color.g, color.b);
-                
-                // Compare with last state
-                if let Some(last) = last_light_colors[i] {
-                    // Check if change is significant enough (Distance ~10 in RGB)
-                    if color_dist_rgb(last, curr_val) < 10.0 {
-                         continue;
-                    }
-                }
-                last_light_colors[i] = Some(curr_val);
-    
-                // Convert RGB to xy directly
-                let (x, y) = rgb_to_xy(color.r, color.g, color.b);
-
-                // Brightness: Max(RGB) mapped to 0-100
-                let max_c = color.r.max(color.g).max(color.b) as f32;
-                let bri_val = (max_c / 255.0 * 100.0).clamp(0.0, 100.0);
-                    
-                // Dynamic transition time
-                // If colors are close (small change), move slowly (smooth).
-                // If colors are far (drastic change), move fast.
-                let dist = if let Some(last) = last_light_colors[i] {
-                    color_dist_rgb(last, curr_val)
-                } else {
-                    100.0
-                };
-                
-                let transition_time = if is_cut {
-                    0 
-                } else if dist < 40.0 {
-                    500 // 500ms (Smooth)
-                } else {
-                    100 // 100ms (Fast)
-                };
-
-                let cmd = CommandLight::default()
-                    .on()
-                    .with_brightness(bri_val)
-                    .with_xy(x, y)
-                    .with_transition_time(transition_time);
-                
-                let bridge = auth_bridge.clone();
-                let id = light_id.clone();
-                
-                let i_copy = i; 
-                tokio::spawn(async move {
-                    match bridge.set_light_state(&id, &cmd).await {
-                        Ok(_) => {
-                             // println!("Sent to #{}: xy({:.3}, {:.3}) bri({})", i_copy, x, y, bri_val);
-                        },
-                        Err(e) => {
-                             eprintln!("Error sending to #{}: {:?}", i_copy, e);
-                        }
-                    }
-                });
-            }
-        }
-        
-        
-        // Wait ~150ms to throttle (Hue Bridge limit is ~10-20 cmds/sec total, safe is ~5-10)
-        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
     }
 }
 
-// ... setup_shm ... (same as before)
+async fn sync_light(
+    bridge: Arc<Bridge>,
+    id: String,
+    index: usize,
+    mut updates: watch::Receiver<Vec<ColorStats>>,
+) {
+    let mut delivered = None;
+    loop {
+        let next = {
+            let palette = updates.borrow_and_update();
+            palette
+                .iter()
+                .cycle()
+                .nth(index)
+                .map(|color| (color.r, color.g, color.b))
+        };
+        if let Some(rgb) = next && delivered != Some(rgb) {
+            let command = light_command(rgb);
+            match timeout(HUE_REQUEST_TIMEOUT, bridge.set_light_state(&id, &command)).await {
+                Ok(Ok(())) => {
+                    delivered = Some(rgb);
+                    // A more recent scene may already be available.
+                    continue;
+                }
+                Ok(Err(error)) => eprintln!("Error updating light {id}: {error:?}"),
+                Err(_) => eprintln!("Timed out updating light {id}"),
+            }
+            delivered = None;
+            tokio::select! {
+                _ = sleep(HUE_RETRY_INTERVAL) => {},
+                changed = updates.changed() => if changed.is_err() { break; },
+            }
+            continue;
+        }
+        if updates.changed().await.is_err() {
+            break;
+        }
+    }
+}
 
-// ... capture_and_process ...
-// Modified to return Option<ColorStats>
+fn light_command((r, g, b): (u8, u8, u8)) -> CommandLight {
+    let command = CommandLight::default().with_transition_time(0);
+    let brightest = r.max(g).max(b);
+    if brightest == 0 {
+        return command.off();
+    }
+    let (x, y) = rgb_to_xy(r, g, b);
+    command
+        .on()
+        .with_brightness(f32::from(brightest) / 255.0 * 100.0)
+        .with_xy(x, y)
+}
+
 fn capture_and_process(
     conn: &impl Connection,
     shm_seg: ShmSeg,
     shm_ptr: *const u8,
     geo: &CaptureGeometry,
-    last_signature: &mut Option<FrameSignature>,
-    last_light_colors: &[Option<(u8, u8, u8)>],
-    stability_bonus: f32,
-) -> Result<(Vec<ColorStats>, bool)> {
+    detector: &mut SceneDetector,
+) -> Result<Option<Vec<ColorStats>>> {
     let cookie = conn.shm_get_image(
         geo.root,
         geo.x,
@@ -398,48 +300,36 @@ fn capture_and_process(
         0,
     )?;
     
-    let _reply = cookie.reply().context("Failed to get image")?;
+    let reply = cookie.reply().context("Failed to get image")?;
     
     let len = (geo.width as usize) * (geo.height as usize) * 4;
+    anyhow::ensure!(reply.size as usize == len, "Expected a 32-bit X11 image");
     let data = unsafe { std::slice::from_raw_parts(shm_ptr, len) };
-    
-    let last_light_colors_flattened: Vec<(u8, u8, u8)> = last_light_colors
-        .iter()
-        .filter_map(|x| *x)
-        .collect();
-
-    let (stats, current_sig) = analyze_colors(data, &last_light_colors_flattened, stability_bonus);
-    
-    // Detect Scene Change
-    let mut is_cut = false;
-    if let Some(last) = last_signature {
-        let diff = diff_signatures(last, &current_sig);
-        // Threshold: 0.5 means ~25% of the screen changed color buckets effectively
-        // Since max diff is 2.0 (complete disjoint), 0.5 is significant but allows some noise.
-        if diff > 0.5 {
-            is_cut = true;
-            println!("!!! SCENE CUT DETECTED (Diff: {:.3}) !!!", diff);
-        }
+    let width = usize::from(geo.width);
+    let height = usize::from(geo.height);
+    let Some(change) = detector.update(data, width, height) else {
+        return Ok(None);
+    };
+    match change {
+        SceneChange::Initial => println!("--- Initial scene palette ---"),
+        SceneChange::Cut { score } => println!("--- Scene cut (score: {score:.1}) ---"),
     }
-    *last_signature = Some(current_sig);
 
-    println!("--- Frame Palette (RGB) ---");
-
+    let stats = extract_palette(data, width, height);
     for (i, stat) in stats.iter().take(5).enumerate() {
         let name = Color::similar_static([stat.r, stat.g, stat.b]);
         
         println!(
-            "#{}: RGB({}, {}, {}) ({}) | Count: {} | Score: {:.0}",
+            "#{}: RGB({}, {}, {}) ({}) | Samples: {} | Score: {:.3}",
             i + 1, stat.r, stat.g, stat.b, name, stat.count, stat.score
         );
     }
     
     println!("---------------------------");
     
-    Ok((stats, is_cut))
+    Ok((!stats.is_empty()).then_some(stats))
 }
 
-// ... analyze_colors, rgb_to_hsv, hsv_to_rgb, calculate_weight ... (same as before)
 fn setup_shm(
     conn: &impl Connection,
     size: usize,
@@ -466,97 +356,6 @@ fn setup_shm(
     unsafe { libc::shmctl(shm_id, libc::IPC_RMID, ptr::null_mut()) };
 
     Ok((shm_id, shm_ptr as *mut u8, shm_seg))
-}
-
-fn analyze_colors(data: &[u8], last_colors: &[(u8, u8, u8)], stability_bonus: f32) -> (Vec<ColorStats>, FrameSignature) {
-    let mut groups: HashMap<&'static str, (u64, u64, u64, u32)> = HashMap::new();
-    let mut color_name_cache: HashMap<(u8, u8, u8), &'static str> = HashMap::new();
-    let mut total_pixels = 0u32;
-    
-    let step_pixels = 5; 
-    let stride = 4 * step_pixels;
-    
-    for chunk in data.chunks_exact(stride) {
-        if chunk.len() >= 3 {
-             let b = chunk[0];
-             let g = chunk[1];
-             let r = chunk[2];
-             
-             let name = color_name_cache.entry((r, g, b)).or_insert_with(|| {
-                 Color::similar_static([r, g, b])
-             });
-             
-             let entry = groups.entry(name).or_insert((0, 0, 0, 0));
-             entry.0 += r as u64;
-             entry.1 += g as u64;
-             entry.2 += b as u64;
-             entry.3 += 1;
-             total_pixels += 1;
-        }
-    }
-
-    // Build Signature
-    let mut signature = FrameSignature::new();
-    if total_pixels > 0 {
-        for (name, (_, _, _, count)) in &groups {
-            signature.insert(name, *count as f32 / total_pixels as f32);
-        }
-    }
-    
-    let mut candidates: Vec<ColorStats> = groups.into_iter().map(|(_name, (sr, sg, sb, count))| {
-        let avg_r = (sr / count as u64) as u8;
-        let avg_g = (sg / count as u64) as u8;
-        let avg_b = (sb / count as u64) as u8;
-        
-        // Calculate weight based on colorfulness (saturation)
-        let r_f = avg_r as f32;
-        let g_f = avg_g as f32;
-        let b_f = avg_b as f32;
-        
-        let max = r_f.max(g_f).max(b_f);
-        let min = r_f.min(g_f).min(b_f);
-        let delta = max - min; // Crude saturation/chroma proxy
-        
-        // Boost factor: 
-        // If gray (delta low), weight ~ 1.0
-        // If colorful (delta high), weight up to 20.0
-        let saturation_score = delta / 255.0; // 0.0 to 1.0
-        let weight = 1.0 + (saturation_score * saturation_score * 30.0);
-        
-        // Penalize very dark colors
-        let weight = if max < 30.0 { weight * 0.1 } else { weight };
-        
-        // Stability Bonus
-        let mut stability_mult = 1.0;
-        for &prev in last_colors {
-             let dist = color_dist_rgb(prev, (avg_r, avg_g, avg_b));
-             if dist < 20.0 {
-                 stability_mult += stability_bonus;
-             }
-        }
-        let weight = weight * stability_mult;
-
-        let final_count = count as f32 * weight;
-
-        ColorStats {
-            r: avg_r,
-            g: avg_g,
-            b: avg_b,
-            count,
-            score: final_count,
-        }
-    })
-    .collect();
-        
-    candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    
-    (candidates, signature)
-}
-
-fn color_dist_rgb(c1: (u8, u8, u8), c2: (u8, u8, u8)) -> f32 {
-    let (r1, g1, b1) = (c1.0 as f32, c1.1 as f32, c1.2 as f32);
-    let (r2, g2, b2) = (c2.0 as f32, c2.1 as f32, c2.2 as f32);
-    ((r1-r2).powi(2) + (g1-g2).powi(2) + (b1-b2).powi(2)).sqrt()
 }
 
 #[allow(non_snake_case)]
@@ -589,5 +388,35 @@ fn parse_ip(ip_str: &str) -> Result<[u8; 4]> {
         anyhow::bail!("Invalid IP format");
     }
     Ok([parts[0], parts[1], parts[2], parts[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_bridge_and_monitor_from_legacy_config() {
+        let config: AppConfig = serde_json::from_str(
+            r#"{"ip":"192.0.2.1","username":"test-user","monitor_index":1,"stability_bonus":2.0}"#,
+        )
+        .unwrap();
+        assert_eq!(config.ip, "192.0.2.1");
+        assert_eq!(config.username, "test-user");
+        assert_eq!(config.monitor_index, Some(1));
+    }
+
+    #[test]
+    fn switches_off_for_black_and_sends_color_for_a_visible_palette() {
+        let off = serde_json::to_value(light_command((0, 0, 0))).unwrap();
+        assert_eq!(off["on"]["on"], false);
+        assert_eq!(off["dynamics"]["duration"], 0);
+        assert!(off.get("dimming").is_none());
+
+        let red = serde_json::to_value(light_command((255, 0, 0))).unwrap();
+        assert_eq!(red["on"]["on"], true);
+        assert_eq!(red["dimming"]["brightness"], 100.0);
+        assert_eq!(red["dynamics"]["duration"], 0);
+        assert!(red["color"]["xy"]["x"].as_f64().unwrap() > 0.6);
+    }
 }
 

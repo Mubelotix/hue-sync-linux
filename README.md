@@ -13,17 +13,14 @@ What does that mean? It means the code was written quickly, with a focus on "get
 ## Features
 
 - **Real-time Screen Capture**: Uses X11 SHM for low-latency screen capture.
-- **Vibrancy-First Color Algorithm**: The color extraction logic is tuned to prefer vibrant, interesting colors over dull grays and blacks.
-- **Dynamic Transitions**:
-  - **Smooth**: For subtle color shifts.
-  - **Snappy**: For drastic scene changes or cuts.
+- **Ranked Color Palette**: Wu quantization in OKLab extracts representative colors. Ranking favors vivid colors with meaningful screen coverage and avoids putting several near-identical shades first.
+- **Scene-Synced Lighting**: Checks the screen for hard cuts about every 150 ms, selects a new palette on the first frame and at each detected cut, and holds the colors between cuts.
 - **Multi-Monitor Support**: Choose which monitor to sync with.
-- **Stability Bonus**: Keeps the lighting consistent by favoring colors that persist across frames, reducing flicker.
 
 ## Prerequisities
 
-- Linux system with X11
-- Rust toolchain (`cargo`)
+- Linux system with X11 and the XCB development library (`libxcb1-dev` on Debian/Ubuntu)
+- Rust 1.90 or later (`cargo`)
 - Philips Hue Bridge and Lights
 
 ## Installation & Usage
@@ -45,5 +42,9 @@ What does that mean? It means the code was written quickly, with a focus on "get
    - Value prompt: Press the physical button on your Hue Bridge to pair.
 
 4. **Configuration:**
-   - Settings are saved to `config.json` in the run directory.
-   - You can edit this file to tweak the `stability_bonus` or change the target monitor/IP.
+    - Settings are saved to `config.json` in the run directory.
+   - You can edit this file to change the target monitor or bridge IP.
+
+## Scene detection test data
+
+The [Artemis II scene fixture](tests/fixtures/artemis-ii-scene-cuts.json) identifies the test video, its hard-cut frame indices, and one gradual dissolve. Frame indices start at zero.

@@ -1,0 +1,15 @@
+{
+  "title": "30 sec Artemis II Mission Animation",
+  "author": "NASA",
+  "license": "Public domain in the United States",
+  "source": "https://commons.wikimedia.org/wiki/File:30_sec_Artemis_II_Mission_Animation_-_ART2-30sActionCut-20240410-4K_(1847968967458).webm",
+  "video_720p": "https://upload.wikimedia.org/wikipedia/commons/transcoded/f/f2/30_sec_Artemis_II_Mission_Animation_-_ART2-30sActionCut-20240410-4K_%281847968967458%29.webm/30_sec_Artemis_II_Mission_Animation_-_ART2-30sActionCut-20240410-4K_%281847968967458%29.webm.720p.vp9.webm",
+  "video_sha256": "7df8e3a54de48ba70126c8f6df5bc9fd9ff355077134159d1d783f43db6d2546",
+  "fps": 30,
+  "frame_count": 900,
+  "hard_cut_frames": [
+    60, 85, 110, 136, 161, 187, 213, 259, 288, 316, 362, 390, 416, 442,
+    468, 494, 519, 544, 574, 580, 587, 594, 601, 607, 613, 619, 625, 632, 842
+  ],
+  "dissolve_midpoint_frames": [228]
+}
