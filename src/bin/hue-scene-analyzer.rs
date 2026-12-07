@@ -1,9 +1,11 @@
 use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::process::{ChildStdout, Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use quantette::deps::palette::{Srgb, cast};
 use serde::Serialize;
+use tempfile::{SpooledTempFile, spooled_tempfile};
 
 #[path = "../palette.rs"]
 mod palette;
@@ -14,8 +16,10 @@ const MAX_EDGE: usize = 320;
 // Matches FFmpeg's 20/3 frames per second below, in Jellyfin's 100 ns units.
 const SAMPLE_TICKS: u64 = 1_500_000;
 const TARGET_SCENE_TICKS: u64 = 40_000_000;
+const SAMPLE_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+const SAMPLE_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Scene {
     position_ticks: u64,
@@ -31,14 +35,16 @@ fn main() -> Result<()> {
         .to_str()
         .context("Invalid video stream index")?
         .parse()?;
-    // Keep only scores in memory on the first pass, then extract palettes for
-    // the selected frames on the second pass.
-    let scores = with_frames(ffmpeg, file, stream_index, score_frames)?;
+    let (scores, samples) = with_frames(ffmpeg, file, stream_index, score_frames)?;
     ensure!(!scores.is_empty(), "FFmpeg produced no usable video frames");
     let selected = select_scenes(&scores);
-    let timeline = with_frames(ffmpeg, file, stream_index, |frames| {
-        extract_scenes(frames, &selected)
-    })?;
+    let timeline = match samples.and_then(|mut store| store.extract_scenes(&selected).ok()) {
+        Some(timeline) => timeline,
+        // A full or unwritable temporary filesystem must not prevent analysis.
+        None => with_frames(ffmpeg, file, stream_index, |frames| {
+            extract_scenes(frames, &selected)
+        })?,
+    };
     serde_json::to_writer(io::stdout().lock(), &timeline)?;
     Ok(())
 }
@@ -81,21 +87,69 @@ fn with_frames<T>(
     Ok(result)
 }
 
-fn score_frames(frames: impl BufRead) -> Result<Vec<f32>> {
+fn score_frames(frames: impl BufRead) -> Result<(Vec<f32>, Option<SampleStore>)> {
     let mut detector = scene::SceneDetector::default();
     let mut scores = Vec::new();
-    let mut bgra = Vec::new();
-    read_frames(frames, |_, rgb, width, height| {
-        to_bgra(rgb, &mut bgra);
-        let score = match detector.update(&bgra, width, height) {
-            Some(scene::FrameChange::Compared { score }) => score,
-            Some(scene::FrameChange::Initial) => f32::INFINITY,
-            None => anyhow::bail!("Could not score video frame"),
+    let mut store = Some(SampleStore::new());
+    let mut samples = Vec::new();
+    read_frames(frames, |_, pixels, width, height| {
+        let score = match detector.update(pixels, width, height) {
+            scene::FrameChange::Compared { score } => score,
+            scene::FrameChange::Initial => f32::INFINITY,
         };
         scores.push(score);
+        if let Some(active_store) = &mut store {
+            palette::sample_frame(pixels, width, height, &mut samples);
+            if active_store.append(&samples).is_err() {
+                store = None;
+            }
+        }
         Ok(())
     })?;
-    Ok(scores)
+    Ok((scores, store))
+}
+
+// Scene selection needs the scores for the whole video. Save just the RGB grid
+// used by the palette algorithm so that we can quantize the winners without
+// decoding the video again. Large grids spill to an anonymous temporary file.
+struct SampleStore {
+    file: SpooledTempFile,
+    offsets: Vec<u64>,
+}
+
+impl SampleStore {
+    fn new() -> Self {
+        Self {
+            file: spooled_tempfile(SAMPLE_MEMORY_BYTES),
+            offsets: vec![0],
+        }
+    }
+
+    fn append(&mut self, samples: &[Srgb<u8>]) -> Result<()> {
+        let bytes = cast::into_component_slice(samples);
+        let end = self.offsets.last().unwrap() + bytes.len() as u64;
+        ensure!(
+            end <= SAMPLE_LIMIT_BYTES,
+            "Palette samples exceed temporary storage limit"
+        );
+        self.file.write_all(bytes)?;
+        self.offsets.push(end);
+        Ok(())
+    }
+
+    fn extract_scenes(&mut self, selected: &[usize]) -> Result<Vec<Scene>> {
+        let mut bytes = Vec::new();
+        selected
+            .iter()
+            .map(|&frame| {
+                let start = self.offsets[frame];
+                bytes.resize((self.offsets[frame + 1] - start) as usize, 0);
+                self.file.seek(SeekFrom::Start(start))?;
+                self.file.read_exact(&mut bytes)?;
+                scene_from_samples(frame, cast::from_component_slice(&bytes))
+            })
+            .collect()
+    }
 }
 
 fn select_scenes(scores: &[f32]) -> Vec<usize> {
@@ -126,22 +180,11 @@ fn select_scenes(scores: &[f32]) -> Vec<usize> {
 
 fn extract_scenes(frames: impl BufRead, selected: &[usize]) -> Result<Vec<Scene>> {
     let mut timeline = Vec::with_capacity(selected.len());
-    let mut bgra = Vec::new();
-    read_frames(frames, |frame, rgb, width, height| {
+    let mut samples = Vec::new();
+    read_frames(frames, |frame, pixels, width, height| {
         if selected.get(timeline.len()) == Some(&frame) {
-            to_bgra(rgb, &mut bgra);
-            let colors: Vec<_> = palette::extract_palette(&bgra, width, height)
-                .into_iter()
-                .map(|color| [color.r, color.g, color.b])
-                .collect();
-            ensure!(
-                !colors.is_empty(),
-                "Could not extract palette for frame {frame}"
-            );
-            timeline.push(Scene {
-                position_ticks: frame as u64 * SAMPLE_TICKS,
-                colors,
-            });
+            palette::sample_frame(pixels, width, height, &mut samples);
+            timeline.push(scene_from_samples(frame, &samples)?);
         }
         Ok(())
     })?;
@@ -152,9 +195,24 @@ fn extract_scenes(frames: impl BufRead, selected: &[usize]) -> Result<Vec<Scene>
     Ok(timeline)
 }
 
+fn scene_from_samples(frame: usize, samples: &[Srgb<u8>]) -> Result<Scene> {
+    let colors: Vec<_> = palette::rank_palette(samples)
+        .into_iter()
+        .map(|color| [color.r, color.g, color.b])
+        .collect();
+    ensure!(
+        !colors.is_empty(),
+        "Could not extract palette for frame {frame}"
+    );
+    Ok(Scene {
+        position_ticks: frame as u64 * SAMPLE_TICKS,
+        colors,
+    })
+}
+
 fn read_frames(
     mut frames: impl BufRead,
-    mut visit: impl FnMut(usize, &[u8], usize, usize) -> Result<()>,
+    mut visit: impl FnMut(usize, &[Srgb<u8>], usize, usize) -> Result<()>,
 ) -> Result<()> {
     let mut header = String::new();
     let mut rgb = Vec::new();
@@ -186,18 +244,11 @@ fn read_frames(
 
         rgb.resize(width * height * 3, 0);
         frames.read_exact(&mut rgb)?;
-        visit(frame, &rgb, width, height)?;
+        visit(frame, cast::from_component_slice(&rgb), width, height)?;
         frame += 1;
     }
 
     Ok(())
-}
-
-fn to_bgra(rgb: &[u8], bgra: &mut Vec<u8>) {
-    bgra.resize(rgb.len() / 3 * 4, 0);
-    for (src, dst) in rgb.chunks_exact(3).zip(bgra.chunks_exact_mut(4)) {
-        dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
-    }
 }
 
 #[cfg(test)]
@@ -218,10 +269,14 @@ mod tests {
             frames.extend(rgb.repeat(2));
         }
 
-        let scores = score_frames(frames.as_slice()).unwrap();
+        let (scores, samples) = score_frames(frames.as_slice()).unwrap();
         let selected = select_scenes(&scores);
         assert_eq!(selected, [0, 32, 60]);
         let timeline = extract_scenes(frames.as_slice(), &selected).unwrap();
+        assert_eq!(
+            samples.unwrap().extract_scenes(&selected).unwrap(),
+            timeline
+        );
         assert_eq!(timeline.len(), 3);
         assert_eq!(timeline[0].position_ticks, 0);
         assert_eq!(timeline[0].colors, [[255, 0, 0]]);

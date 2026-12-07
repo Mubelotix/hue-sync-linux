@@ -23,32 +23,28 @@ struct Candidate {
     base_score: f32,
 }
 
-pub(crate) fn extract_palette(data: &[u8], width: usize, height: usize) -> Vec<ColorStats> {
-    rank_palette(&sample_frame(data, width, height))
-}
-
-fn sample_frame(data: &[u8], width: usize, height: usize) -> Vec<Srgb<u8>> {
-    if width == 0 || height == 0 || width > data.len() / 4 / height {
-        return Vec::new();
-    }
-
+pub(crate) fn sample_frame(
+    pixels: &[Srgb<u8>],
+    width: usize,
+    height: usize,
+    samples: &mut Vec<Srgb<u8>>,
+) {
     // Sample the centers of a 2D grid, preserving the frame's aspect ratio.
     let longest = width.max(height).max(SAMPLE_LONG_EDGE);
     let columns = (width * SAMPLE_LONG_EDGE / longest).max(1);
     let rows = (height * SAMPLE_LONG_EDGE / longest).max(1);
-    let mut pixels = Vec::with_capacity(rows * columns);
+    samples.clear();
+    samples.reserve(rows * columns);
     for row in 0..rows {
         let y = (2 * row + 1) * height / (2 * rows);
         for column in 0..columns {
             let x = (2 * column + 1) * width / (2 * columns);
-            let offset = 4 * (y * width + x);
-            pixels.push(Srgb::new(data[offset + 2], data[offset + 1], data[offset]));
+            samples.push(pixels[y * width + x]);
         }
     }
-    pixels
 }
 
-fn rank_palette(pixels: &[Srgb<u8>]) -> Vec<ColorStats> {
+pub(crate) fn rank_palette(pixels: &[Srgb<u8>]) -> Vec<ColorStats> {
     let pipeline = Pipeline::new().palette_size(PaletteSize::from_u8_clamped(CLUSTER_COUNT));
     let Ok(input) = pipeline.input_slice(pixels) else {
         return Vec::new();
@@ -133,13 +129,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn samples_small_bgrx_frames_and_rejects_truncation() {
-        let frame = [25, 50, 100, 0, 60, 120, 240, 0];
-        assert_eq!(
-            sample_frame(&frame, 2, 1),
-            [Srgb::new(100, 50, 25), Srgb::new(240, 120, 60)]
-        );
-        assert!(sample_frame(&frame[..7], 2, 1).is_empty());
+    fn samples_small_rgb_frames() {
+        let frame = [Srgb::new(100, 50, 25), Srgb::new(240, 120, 60)];
+        let mut samples = Vec::new();
+        sample_frame(&frame, 2, 1, &mut samples);
+        assert_eq!(samples, frame);
     }
 
     #[test]
