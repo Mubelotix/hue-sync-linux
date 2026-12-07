@@ -2,14 +2,24 @@
 name = "hue-sync-linux"
 version = "0.1.0"
 edition = "2024"
+default-run = "hue-sync-linux"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:libc", "dep:x11rb", "dep:color-name", "dep:reqwest", "dep:tokio"]
+
+[[bin]]
+name = "hue-sync-linux"
+path = "src/main.rs"
+required-features = ["desktop"]
 
 [dependencies]
 anyhow = "1.0"
-libc = "0.2"
-x11rb = { version = "0.13", features = ["allow-unsafe-code", "shm", "randr"] }
-color-name = "1.1"
+libc = { version = "0.2", optional = true }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "shm", "randr"], optional = true }
+color-name = { version = "1.1", optional = true }
 quantette = { version = "0.6", default-features = false, features = ["std"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+tokio = { version = "1", features = ["full"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

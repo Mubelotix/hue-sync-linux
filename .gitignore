@@ -2,3 +2,5 @@
 config.json
 /color-benchmark-data/
 /movie-screenshots/
+/jellyfin/bin/
+/jellyfin/obj/

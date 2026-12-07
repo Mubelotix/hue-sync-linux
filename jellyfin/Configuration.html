@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html>
+<head><title>Hue Sync</title></head>
+<body>
+    <div id="HueSyncPage" data-role="page" class="page type-interior pluginConfigurationPage">
+        <div data-role="content">
+            <div class="content-primary">
+                <h2>Hue Sync</h2>
+                <form id="HueSyncForm">
+                    <label class="checkboxContainer">
+                        <input is="emby-checkbox" id="HueSyncEnabled" type="checkbox" />
+                        <span>Enable lighting sync</span>
+                    </label>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="HueSyncUrl">Home Assistant URL</label>
+                        <input is="emby-input" id="HueSyncUrl" type="url" placeholder="http://homeassistant:8123" />
+                        <div class="fieldDescription">Use a URL reachable from the Jellyfin container. Set the token via HA_TOKEN or HA_TOKEN_FILE on the server.</div>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="HueSyncLights">Light entities</label>
+                        <input is="emby-input" id="HueSyncLights" type="text" placeholder="light.left, light.right" />
+                        <div class="fieldDescription">Comma-separated color-capable entities in palette order.</div>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="HueSyncDevice">Jellyfin device ID (optional)</label>
+                        <input is="emby-input" id="HueSyncDevice" type="text" />
+                        <div class="fieldDescription">Copy the ID from Dashboard → Devices. Leave blank to allow the first active video session to use the lights.</div>
+                    </div>
+                    <button is="emby-button" type="submit" class="raised button-submit block">Save</button>
+                </form>
+            </div>
+        </div>
+        <script type="text/javascript">
+            (() => {
+                const page = document.querySelector('#HueSyncPage');
+                const pluginId = '40328a87-83cf-41e6-bb91-d06352734703';
+                const field = id => page.querySelector('#HueSync' + id);
+                page.addEventListener('pageshow', async () => {
+                    Dashboard.showLoadingMsg();
+                    try {
+                        const config = await ApiClient.getPluginConfiguration(pluginId);
+                        field('Enabled').checked = config.Enabled;
+                        field('Url').value = config.HomeAssistantUrl;
+                        field('Lights').value = config.LightEntities;
+                        field('Device').value = config.DeviceId;
+                    } catch {
+                        Dashboard.alert('Could not load Hue Sync settings.');
+                    } finally {
+                        Dashboard.hideLoadingMsg();
+                    }
+                });
+                field('Form').addEventListener('submit', async event => {
+                    event.preventDefault();
+                    Dashboard.showLoadingMsg();
+                    try {
+                        const config = await ApiClient.getPluginConfiguration(pluginId);
+                        config.Enabled = field('Enabled').checked;
+                        config.HomeAssistantUrl = field('Url').value.trim();
+                        config.LightEntities = field('Lights').value.trim();
+                        config.DeviceId = field('Device').value.trim();
+                        const result = await ApiClient.updatePluginConfiguration(pluginId, config);
+                        Dashboard.processPluginConfigurationUpdateResult(result);
+                    } catch {
+                        Dashboard.alert('Could not save Hue Sync settings.');
+                    } finally {
+                        Dashboard.hideLoadingMsg();
+                    }
+                });
+            })();
+        </script>
+    </div>
+</body>
+</html>

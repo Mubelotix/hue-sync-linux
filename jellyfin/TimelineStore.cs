@@ -1,0 +1,168 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller.MediaEncoding;
+using Microsoft.Extensions.Logging;
+
+namespace HueSync.Jellyfin;
+
+internal sealed record Scene(long PositionTicks, int[][] Colors);
+
+internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encoder, ILogger<TimelineStore> logger)
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public async Task<Scene[]> LoadOrAnalyzeAsync(string path, int streamIndex, CancellationToken cancellationToken)
+    {
+        var source = new FileInfo(path);
+        // Change the cache version when the analysis or timeline format changes.
+        var key = JsonSerializer.SerializeToUtf8Bytes(new { Version = 1, source.FullName, source.Length, source.LastWriteTimeUtc, streamIndex });
+        var directory = Path.Combine(paths.CachePath, "hue-sync");
+        var cachePath = Path.Combine(directory, Convert.ToHexString(SHA256.HashData(key)) + ".json");
+        if (File.Exists(cachePath))
+        {
+            try
+            {
+                await using var saved = File.OpenRead(cachePath);
+                return await ReadTimelineAsync(saved, cancellationToken);
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException)
+            {
+                logger.LogWarning(ex, "Could not read the cached Hue Sync timeline; reanalyzing");
+            }
+        }
+
+        logger.LogInformation("Analyzing Hue Sync scenes in {File}", source.Name);
+        var timeline = await AnalyzeAsync(source.FullName, streamIndex, cancellationToken);
+        var current = new FileInfo(path);
+        if (current.Length != source.Length || current.LastWriteTimeUtc != source.LastWriteTimeUtc)
+        {
+            throw new IOException("The media file changed during scene analysis");
+        }
+
+        var temporary = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(directory);
+            await using (var output = File.Create(temporary))
+            {
+                await JsonSerializer.SerializeAsync(output, timeline, JsonOptions, cancellationToken);
+            }
+
+            File.Move(temporary, cachePath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(ex, "Could not cache the Hue Sync timeline");
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+            {
+                try
+                {
+                    File.Delete(temporary);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning(ex, "Could not remove temporary Hue Sync cache file");
+                }
+            }
+        }
+
+        logger.LogInformation("Hue Sync analysis completed for {File}: {Count} scenes", source.Name, timeline.Length);
+        return timeline;
+    }
+
+    private async Task<Scene[]> AnalyzeAsync(string path, int streamIndex, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var architecture = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.X64 => "x64",
+            Architecture.Arm64 => "arm64",
+            _ => throw new PlatformNotSupportedException("Hue Sync supports Linux x64 and arm64"),
+        };
+        if (!OperatingSystem.IsLinux())
+        {
+            throw new PlatformNotSupportedException("Hue Sync supports Linux x64 and arm64");
+        }
+
+        var executable = Path.Combine(Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!, $"hue-scene-analyzer-linux-{architecture}");
+        var mode = File.GetUnixFileMode(executable);
+        if (!mode.HasFlag(UnixFileMode.UserExecute))
+        {
+            File.SetUnixFileMode(executable, mode | UnixFileMode.UserExecute);
+        }
+
+        var startInfo = new ProcessStartInfo(executable)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            ArgumentList = { encoder.EncoderPath, path, streamIndex.ToString(CultureInfo.InvariantCulture) },
+        };
+        startInfo.Environment.Remove("HA_TOKEN");
+        startInfo.Environment.Remove("HA_TOKEN_FILE");
+        using var process = Process.Start(startInfo) ?? throw new IOException("Could not start the scene analyzer");
+        var errors = process.StandardError.ReadToEndAsync();
+        try
+        {
+            // Read the two pipes concurrently, then check the exit code before accepting output.
+            using var output = new MemoryStream();
+            await process.StandardOutput.BaseStream.CopyToAsync(output, cancellationToken);
+            await process.WaitForExitAsync(cancellationToken);
+            var diagnostics = (await errors).Trim();
+            if (process.ExitCode != 0)
+            {
+                throw new IOException($"Scene analyzer exited with code {process.ExitCode}: {diagnostics}");
+            }
+
+            output.Position = 0;
+            return await ReadTimelineAsync(output, cancellationToken);
+        }
+        finally
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch (InvalidOperationException) when (process.HasExited)
+            {
+                // The analyzer finished while cancellation was being handled.
+            }
+
+            await process.WaitForExitAsync();
+            await errors;
+        }
+    }
+
+    private static async Task<Scene[]> ReadTimelineAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        var timeline = await JsonSerializer.DeserializeAsync<Scene[]>(stream, JsonOptions, cancellationToken);
+        if (timeline is not { Length: > 0 } || timeline[0]?.PositionTicks != 0)
+        {
+            throw new InvalidDataException("The Hue Sync timeline has no initial scene");
+        }
+
+        long previous = -1;
+        foreach (var scene in timeline)
+        {
+            if (scene is null || scene.PositionTicks <= previous || scene.Colors is not { Length: > 0 }
+                || scene.Colors.Any(color => color is not { Length: 3 } || color.Any(channel => channel is < 0 or > 255)))
+            {
+                throw new InvalidDataException("The Hue Sync timeline contains an invalid scene");
+            }
+
+            previous = scene.PositionTicks;
+        }
+
+        return timeline;
+    }
+}
