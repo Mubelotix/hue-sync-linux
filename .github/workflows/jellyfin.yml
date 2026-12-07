@@ -31,8 +31,8 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          cargo test --locked --no-default-features --bin hue-scene-analyzer
-          cargo build --locked --release --no-default-features --bin hue-scene-analyzer --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+          cargo test --locked --bin hue-scene-analyzer
+          cargo build --locked --release --bin hue-scene-analyzer --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
       - name: Build and package the plugin
         env:
           VERSION: ${{ steps.version.outputs.value }}

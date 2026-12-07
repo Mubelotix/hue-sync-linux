@@ -69,7 +69,7 @@ internal sealed class HomeAssistant : IDisposable
             return value > 0.04045 ? Math.Pow((value + 0.055) / 1.055, 2.4) : value / 12.92;
         }
 
-        // Same sRGB to CIE xy conversion as the desktop app.
+        // Convert sRGB to CIE xy chromaticity for Home Assistant.
         var r = Linear(color.Red);
         var g = Linear(color.Green);
         var b = Linear(color.Blue);
