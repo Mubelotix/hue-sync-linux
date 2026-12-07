@@ -26,15 +26,108 @@
                         <input is="emby-input" id="HueSyncDevice" type="text" />
                         <div class="fieldDescription">Copy the ID from Dashboard → Devices. Leave blank to allow the first active video session to use the lights.</div>
                     </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="HueSyncLead">Light lead time (ms)</label>
+                        <input is="emby-input" id="HueSyncLead" type="number" min="-5000" max="5000" step="1" required />
+                        <div class="fieldDescription">Positive values send commands before the cut; negative values delay them.</div>
+                    </div>
                     <button is="emby-button" type="submit" class="raised button-submit block">Save</button>
                 </form>
+                <details>
+                    <summary>Calibrate light timing</summary>
+                    <p>Save your Hue Sync settings first. Play the calibration clip on the Jellyfin client you want to test, with sound on. A click and a screen color change mark the same moment about every four seconds. Use Repeat One if you need more time.</p>
+                    <p>If the light changes after the click, increase the lead. If it changes before the click, decrease it. Adjustments take effect during playback and are saved immediately.</p>
+                    <button is="emby-button" type="button" class="raised" id="HueSyncDecrease">Decrease by 25 ms</button>
+                    <button is="emby-button" type="button" class="raised" id="HueSyncIncrease">Increase by 25 ms</button>
+                    <p id="HueSyncCalibrationStatus" role="status"></p>
+                    <div class="fieldDescription">First time: download the clip, put it in a Jellyfin video library (such as Home Videos and Photos), and scan the library.</div>
+                    <button is="emby-button" type="button" class="raised" id="HueSyncDownload">Download calibration clip</button>
+                    <button is="emby-button" type="button" class="raised" id="HueSyncFind">Find clip in library</button>
+                    <a id="HueSyncPlay" target="_blank" rel="noopener" hidden>Open calibration clip in Jellyfin</a>
+                    <p id="HueSyncClipStatus" role="status"></p>
+                </details>
             </div>
         </div>
         <script type="text/javascript">
             (() => {
                 const page = document.querySelector('#HueSyncPage');
                 const pluginId = '40328a87-83cf-41e6-bb91-d06352734703';
+                const clipName = 'Hue Sync Calibration';
                 const field = id => page.querySelector('#HueSync' + id);
+                let saving = false;
+
+                function showLead(value) {
+                    field('Lead').value = value;
+                    field('CalibrationStatus').textContent = `Saved lead: ${value} ms`;
+                }
+
+                async function adjustLead(delta) {
+                    if (saving) return;
+                    saving = true;
+                    field('CalibrationStatus').textContent = 'Saving lead…';
+                    try {
+                        const config = await ApiClient.getPluginConfiguration(pluginId);
+                        const input = field('Lead');
+                        config.LightLeadMilliseconds = Math.max(Number(input.min),
+                            Math.min(Number(input.max), (config.LightLeadMilliseconds ?? 0) + delta));
+                        await ApiClient.updatePluginConfiguration(pluginId, config);
+                        showLead(config.LightLeadMilliseconds);
+                    } catch {
+                        field('CalibrationStatus').textContent = 'Could not save the light lead time.';
+                    } finally {
+                        saving = false;
+                    }
+                }
+
+                field('Decrease').addEventListener('click', () => adjustLead(-25));
+                field('Increase').addEventListener('click', () => adjustLead(25));
+                field('Download').addEventListener('click', async () => {
+                    field('Download').disabled = true;
+                    field('ClipStatus').textContent = '';
+                    try {
+                        const response = await fetch(ApiClient.getUrl('HueSync/CalibrationClip'), {
+                            headers: { 'X-Emby-Token': ApiClient.accessToken() }
+                        });
+                        if (!response.ok) throw new Error('Clip download failed');
+                        const url = URL.createObjectURL(await response.blob());
+                        const link = document.createElement('a');
+                        link.href = url;
+                        link.download = `${clipName}.mp4`;
+                        link.click();
+                        setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    } catch {
+                        field('ClipStatus').textContent = 'Could not download the calibration clip.';
+                    } finally {
+                        field('Download').disabled = false;
+                    }
+                });
+                field('Find').addEventListener('click', async () => {
+                    field('Find').disabled = true;
+                    field('Play').hidden = true;
+                    field('ClipStatus').textContent = 'Looking for the calibration clip…';
+                    try {
+                        const result = await ApiClient.getItems(ApiClient.getCurrentUserId(), {
+                            Recursive: true,
+                            SearchTerm: clipName,
+                            IncludeItemTypes: 'Video,Movie',
+                            Fields: 'Path'
+                        });
+                        const clip = result.Items.find(item => item.Path?.split('/').pop() === `${clipName}.mp4`);
+                        if (!clip) {
+                            field('ClipStatus').textContent = 'Clip not found. Add the downloaded MP4 to a video library and scan it.';
+                            return;
+                        }
+                        const url = new URLSearchParams({ id: clip.Id, serverId: ApiClient.serverId() });
+                        field('Play').href = `#/details?${url}`;
+                        field('Play').hidden = false;
+                        field('ClipStatus').textContent = '';
+                    } catch {
+                        field('ClipStatus').textContent = 'Could not search the Jellyfin library.';
+                    } finally {
+                        field('Find').disabled = false;
+                    }
+                });
+
                 page.addEventListener('pageshow', async () => {
                     Dashboard.showLoadingMsg();
                     try {
@@ -43,6 +136,7 @@
                         field('Url').value = config.HomeAssistantUrl;
                         field('Lights').value = config.LightEntities;
                         field('Device').value = config.DeviceId;
+                        showLead(config.LightLeadMilliseconds ?? 0);
                     } catch {
                         Dashboard.alert('Could not load Hue Sync settings.');
                     } finally {
@@ -51,6 +145,8 @@
                 });
                 field('Form').addEventListener('submit', async event => {
                     event.preventDefault();
+                    if (saving) return;
+                    saving = true;
                     Dashboard.showLoadingMsg();
                     try {
                         const config = await ApiClient.getPluginConfiguration(pluginId);
@@ -58,11 +154,14 @@
                         config.HomeAssistantUrl = field('Url').value.trim();
                         config.LightEntities = field('Lights').value.trim();
                         config.DeviceId = field('Device').value.trim();
+                        config.LightLeadMilliseconds = field('Lead').valueAsNumber;
                         const result = await ApiClient.updatePluginConfiguration(pluginId, config);
+                        showLead(config.LightLeadMilliseconds);
                         Dashboard.processPluginConfigurationUpdateResult(result);
                     } catch {
                         Dashboard.alert('Could not save Hue Sync settings.');
                     } finally {
+                        saving = false;
                         Dashboard.hideLoadingMsg();
                     }
                 });

@@ -30,7 +30,10 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
 public sealed class PluginConfiguration : BasePluginConfiguration
 {
+    internal const int MaxLightLeadMilliseconds = 5000;
+
     public bool Enabled { get; set; }
+    public int LightLeadMilliseconds { get; set; }
     public string HomeAssistantUrl { get; set; } = "";
     public string LightEntities { get; set; } = "";
     public string DeviceId { get; set; } = "";
