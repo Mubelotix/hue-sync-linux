@@ -5,34 +5,34 @@ use std::io::{self, Write};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shm::{ConnectionExt as ShmConnectionExt, Seg as ShmSeg};
 use x11rb::protocol::xproto::{ImageFormat, Window};
-use std::sync::Arc;
 use std::time::Duration;
-use hueclient::{Bridge, CommandLight};
 use serde::{Serialize, Deserialize};
 use std::fs;
 use tokio::sync::watch;
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
 
 use crate::color::ColorHackTrait;
+use crate::home_assistant::HomeAssistant;
 use crate::palette::{ColorStats, extract_palette};
 use crate::scene::{SceneChange, SceneDetector};
 
 mod color;
+mod home_assistant;
 mod palette;
 mod scene;
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct AppConfig {
-    ip: String,
-    username: String,
+    home_assistant_url: String,
+    light_entities: Vec<String>,
     monitor_index: Option<usize>,
 }
 
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(150);
-const HUE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const HUE_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const LIGHT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 struct CaptureGeometry {
     root: Window,
@@ -52,10 +52,12 @@ async fn main() -> Result<()> {
     
     // Check for existing config
     let config_path = "config.json";
-    let mut config: AppConfig = fs::read_to_string(config_path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default();
+    let mut config: AppConfig = match fs::read_to_string(config_path) {
+        Ok(content) => serde_json::from_str(&content).context("Invalid config.json")?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => AppConfig::default(),
+        Err(error) => return Err(error).context("Could not read config.json"),
+    };
+    let mut config_changed = false;
     
     // 2. Monitor Selection (if needed)
     // Gather monitors
@@ -81,27 +83,13 @@ async fn main() -> Result<()> {
             println!("  {}: {}x{} at {},{}", i, c.width, c.height, c.x, c.y);
         }
         
-        print!("Select Monitor [0-{}]: ", crtcs.len() - 1);
-        io::stdout().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let input = input.trim();
+        let input = prompt(&format!("Select Monitor [0-{}]: ", crtcs.len() - 1))?;
         
         if !input.is_empty() {
              if let Ok(idx) = input.parse::<usize>() {
                  if idx < crtcs.len() {
                      config.monitor_index = Some(idx);
-                     // Save immediately (if we have other fields, or partial save?)
-                     // If IP/User are empty, we might be saving partial config, which is fine.
-                     // But wait, if we only have monitor_index, we might lose IP/username if we parsed a default.
-                     // The logic above loads valid config or empty.
-                     // If config was loaded, parsing failures fallback to empty. 
-                     // Assuming config file is valid json or doesn't exist.
-                     
-                     // We should try to save if we have at least partial data.
-                     let json = serde_json::to_string_pretty(&config)?;
-                     fs::write(config_path, json)?;
-                     println!("Monitor preferences saved.");
+                     config_changed = true;
                  } else {
                      println!("Invalid index, defaulting to All.");
                  }
@@ -141,66 +129,44 @@ async fn main() -> Result<()> {
     let size = (width as usize) * (height as usize) * 4;
     let (_shm_id, shm_ptr, shm_seg) = setup_shm(&conn, size)?;
 
-    // 3. Hue Setup
-    let mut auth_bridge: Option<Arc<Bridge>> = None;
-    
-    // Try stored config
-    if !config.ip.is_empty() && !config.username.is_empty()
-         && let Ok(ip_parts) = parse_ip(&config.ip) {
-             let bridge = Bridge::for_ip(ip_parts).with_user(&config.username);
-             // Verify
-             match bridge.get_all_lights().await {
-                 Ok(_) => {
-                     println!("Connected to Hue Bridge at {}", config.ip);
-                     auth_bridge = Some(Arc::new(bridge));
-                 },
-                 Err(e) => println!("Stored connection failed: {:?}", e),
-             }
-         }
-
-    if auth_bridge.is_none() {
-        print!("Enter Hue Bridge IP: ");
-        io::stdout().flush()?;
-        let mut ip_str = String::new();
-        io::stdin().read_line(&mut ip_str)?;
-        let ip_str = ip_str.trim().to_string();
-        
-        let ip_array = parse_ip(&ip_str).context("Invalid IP address")?;
-        let bridge = Bridge::for_ip(ip_array);
-        
-        println!("Please press the link button on the Hue Bridge, then press Enter here.");
-        let mut _input = String::new();
-        io::stdin().read_line(&mut _input)?;
-        
-        println!("Registering...");
-        let registered = bridge.register_application("hue-sync-linux").await
-            .map_err(|e| anyhow::anyhow!("Failed to register: {:?}", e))?;
-            
-        let username = registered.application_key.clone();
-        println!("Registered successfully! Key: {}", username);
-        
-        // Update & Save Config
-        config.ip = ip_str;
-        config.username = username;
-        let json = serde_json::to_string_pretty(&config)?;
-        fs::write(config_path, json)?;
-        println!("Configuration saved to {}", config_path);
-        
-        auth_bridge = Some(Arc::new(registered));
+    let token = std::env::var("HA_TOKEN")
+        .context("Set HA_TOKEN to a Home Assistant long-lived access token before running")?;
+    if config.home_assistant_url.is_empty() {
+        config.home_assistant_url = prompt("Home Assistant URL (including http:// or https://): ")?;
+        config_changed = true;
     }
-    
-    let auth_bridge = auth_bridge.unwrap(); 
-        
-    println!("Finding lights...");
-    let lights = auth_bridge.get_all_lights().await
-        .map_err(|e| anyhow::anyhow!("Failed to get lights: {:?}", e))?;
-        
-    println!("Found {} lights. Starting sync...", lights.len());
+    let home_assistant = HomeAssistant::new(&config.home_assistant_url, &token)?;
+    let lights = home_assistant.color_lights().await?;
+    anyhow::ensure!(!lights.is_empty(), "No color-capable lights found in Home Assistant");
+    if config.light_entities.is_empty() {
+        println!("Color-capable Home Assistant lights:");
+        for light in &lights {
+            println!("  {} ({})", light.entity_id, light.name());
+        }
+        config.light_entities = prompt("Enter light entity IDs separated by commas: ")?
+            .split(',')
+            .map(|id| id.trim().to_owned())
+            .collect();
+        config_changed = true;
+    }
+    for (index, id) in config.light_entities.iter().enumerate() {
+        anyhow::ensure!(
+            lights.iter().any(|light| &light.entity_id == id),
+            "{id:?} is not a color-capable Home Assistant light; check light_entities in config.json"
+        );
+        anyhow::ensure!(!config.light_entities[..index].contains(id), "Duplicate light entity: {id}");
+    }
+    if config_changed {
+        fs::write(config_path, serde_json::to_string_pretty(&config)?)?;
+        println!("Configuration saved to {config_path}");
+    }
+
+    println!("Starting sync for {}...", config.light_entities.join(", "));
     let (scene_palette, updates) = watch::channel(Vec::new());
-    for (index, light) in lights.into_iter().enumerate() {
+    for (index, id) in config.light_entities.into_iter().enumerate() {
         tokio::spawn(sync_light(
-            auth_bridge.clone(),
-            light.id,
+            home_assistant.clone(),
+            id,
             index,
             updates.clone(),
         ));
@@ -228,8 +194,16 @@ async fn main() -> Result<()> {
     }
 }
 
+fn prompt(message: &str) -> Result<String> {
+    print!("{message}");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    anyhow::ensure!(io::stdin().read_line(&mut input)? != 0, "Input closed during setup");
+    Ok(input.trim().to_owned())
+}
+
 async fn sync_light(
-    bridge: Arc<Bridge>,
+    home_assistant: HomeAssistant,
     id: String,
     index: usize,
     mut updates: watch::Receiver<Vec<ColorStats>>,
@@ -245,19 +219,17 @@ async fn sync_light(
                 .map(|color| (color.r, color.g, color.b))
         };
         if let Some(rgb) = next && delivered != Some(rgb) {
-            let command = light_command(rgb);
-            match timeout(HUE_REQUEST_TIMEOUT, bridge.set_light_state(&id, &command)).await {
-                Ok(Ok(())) => {
+            match home_assistant.set_light(&id, rgb).await {
+                Ok(()) => {
                     delivered = Some(rgb);
                     // A more recent scene may already be available.
                     continue;
                 }
-                Ok(Err(error)) => eprintln!("Error updating light {id}: {error:?}"),
-                Err(_) => eprintln!("Timed out updating light {id}"),
+                Err(error) => eprintln!("Error updating light {id}: {error:#}"),
             }
             delivered = None;
             tokio::select! {
-                _ = sleep(HUE_RETRY_INTERVAL) => {},
+                _ = sleep(LIGHT_RETRY_INTERVAL) => {},
                 changed = updates.changed() => if changed.is_err() { break; },
             }
             continue;
@@ -266,19 +238,6 @@ async fn sync_light(
             break;
         }
     }
-}
-
-fn light_command((r, g, b): (u8, u8, u8)) -> CommandLight {
-    let command = CommandLight::default().with_transition_time(0);
-    let brightest = r.max(g).max(b);
-    if brightest == 0 {
-        return command.off();
-    }
-    let (x, y) = rgb_to_xy(r, g, b);
-    command
-        .on()
-        .with_brightness(f32::from(brightest) / 255.0 * 100.0)
-        .with_xy(x, y)
 }
 
 fn capture_and_process(
@@ -358,65 +317,19 @@ fn setup_shm(
     Ok((shm_id, shm_ptr as *mut u8, shm_seg))
 }
 
-#[allow(non_snake_case)]
-fn rgb_to_xy(r: u8, g: u8, b: u8) -> (f32, f32) {
-    let r = r as f32 / 255.0;
-    let g = g as f32 / 255.0;
-    let b = b as f32 / 255.0;
-
-    let r = if r > 0.04045 { ((r + 0.055) / 1.055).powf(2.4) } else { r / 12.92 };
-    let g = if g > 0.04045 { ((g + 0.055) / 1.055).powf(2.4) } else { g / 12.92 };
-    let b = if b > 0.04045 { ((b + 0.055) / 1.055).powf(2.4) } else { b / 12.92 };
-
-    let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
-    let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
-    let z = r * 0.0193339 + g * 0.119_192 + b * 0.9503041;
-    
-    let sum = x + y + z;
-    if sum == 0.0 {
-        return (0.3127, 0.3290);
-    }
-
-    (x / sum, y / sum)
-}
-
-fn parse_ip(ip_str: &str) -> Result<[u8; 4]> {
-    let parts: Vec<u8> = ip_str.split('.')
-        .map(|s| s.parse().unwrap_or(0))
-        .collect();
-    if parts.len() != 4 {
-        anyhow::bail!("Invalid IP format");
-    }
-    Ok([parts[0], parts[1], parts[2], parts[3]])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn reads_bridge_and_monitor_from_legacy_config() {
+    fn preserves_monitor_when_migrating_legacy_config() {
         let config: AppConfig = serde_json::from_str(
             r#"{"ip":"192.0.2.1","username":"test-user","monitor_index":1,"stability_bonus":2.0}"#,
         )
         .unwrap();
-        assert_eq!(config.ip, "192.0.2.1");
-        assert_eq!(config.username, "test-user");
+        assert!(config.home_assistant_url.is_empty());
+        assert!(config.light_entities.is_empty());
         assert_eq!(config.monitor_index, Some(1));
-    }
-
-    #[test]
-    fn switches_off_for_black_and_sends_color_for_a_visible_palette() {
-        let off = serde_json::to_value(light_command((0, 0, 0))).unwrap();
-        assert_eq!(off["on"]["on"], false);
-        assert_eq!(off["dynamics"]["duration"], 0);
-        assert!(off.get("dimming").is_none());
-
-        let red = serde_json::to_value(light_command((255, 0, 0))).unwrap();
-        assert_eq!(red["on"]["on"], true);
-        assert_eq!(red["dimming"]["brightness"], 100.0);
-        assert_eq!(red["dynamics"]["duration"], 0);
-        assert!(red["color"]["xy"]["x"].as_f64().unwrap() > 0.6);
     }
 }
 
