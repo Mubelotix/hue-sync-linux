@@ -22,6 +22,12 @@ internal sealed class PlaybackSync(
     IEventConsumer<PlaybackStopEventArgs>,
     IEventConsumer<SessionEndedEventArgs>
 {
+    internal const long CalibrationDurationTicks = 78 * TimeSpan.TicksPerSecond;
+    // Matches the cuts and decoded colors of the bundled calibration video.
+    private static readonly Scene[] CalibrationTimeline = Enumerable.Range(0, 20)
+        .Select(index => new Scene(index * 39_000_000L, index % 2 == 0 ? [[181, 66, 77]] : [[68, 96, 182]]))
+        .ToArray();
+    private static readonly TimeSpan CalibrationTimeout = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan ProgressTimeout = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(1);
     private readonly Lock _gate = new();
@@ -77,27 +83,73 @@ internal sealed class PlaybackSync(
             if (_active is { } current && current.Matches(args))
             {
                 var now = Stopwatch.GetTimestamp();
-                var estimated = current.PositionAt(now);
+                var clock = current.Clock;
+                var estimated = clock.PositionAt(now);
                 var position = args.PlaybackPositionTicks is >= 0 ? args.PlaybackPositionTicks.Value : estimated;
-                var seek = position < current.Position || Math.Abs(position - estimated) > TimeSpan.TicksPerSecond;
-                if (args.IsPaused || seek)
+                var seek = clock.Report(position, args.IsPaused, now);
+                if (current.Calibration is null && (args.IsPaused || seek))
                 {
                     _lightUpdate?.Cancel();
                 }
 
-                if (seek)
-                {
-                    current.LastSceneIndex = -1;
-                }
-
-                current.Position = position;
-                current.ReportedAt = now;
-                current.Paused = args.IsPaused;
                 WakeScheduler();
             }
         }
 
         return Task.CompletedTask;
+    }
+
+    internal bool ReportCalibration(Guid userId, string? deviceId, Guid calibrationId, CalibrationProgress progress)
+    {
+        lock (_gate)
+        {
+            if (Plugin.Instance?.Configuration.Enabled != true || _active is not { } playback
+                || !playback.IsOwnedBy(userId, deviceId))
+            {
+                return false;
+            }
+
+            if (playback.Calibration is not null && playback.CalibrationId != calibrationId)
+            {
+                return false;
+            }
+
+            if (playback.Calibration is null)
+            {
+                playback.CalibrationId = calibrationId;
+                playback.Calibration = new LightClock(0, true)
+                {
+                    Timeline = CalibrationTimeline,
+                    Duration = CalibrationDurationTicks,
+                };
+                playback.Clock.LastSceneIndex = -1;
+                _lightUpdate?.Cancel();
+            }
+
+            var seek = playback.Calibration.Report(progress.PositionTicks, progress.Paused, Stopwatch.GetTimestamp());
+            playback.CalibrationLead = progress.LeadMilliseconds;
+            if (progress.Paused || seek)
+            {
+                _lightUpdate?.Cancel();
+            }
+
+            WakeScheduler();
+            return true;
+        }
+    }
+
+    internal void EndCalibration(Guid userId, string? deviceId, Guid calibrationId)
+    {
+        lock (_gate)
+        {
+            if (_active is { Calibration: not null } playback && playback.CalibrationId == calibrationId
+                && playback.IsOwnedBy(userId, deviceId))
+            {
+                playback.Calibration = null;
+                _lightUpdate?.Cancel();
+                WakeScheduler();
+            }
+        }
     }
 
     public Task OnEvent(PlaybackStopEventArgs args)
@@ -191,8 +243,8 @@ internal sealed class PlaybackSync(
                 var timeline = await timelines.LoadOrAnalyzeAsync(source.Path, source.VideoStream.Index, stoppingToken);
                 lock (_gate)
                 {
-                    playback.Duration = source.RunTimeTicks;
-                    playback.Timeline = timeline;
+                    playback.Clock.Duration = source.RunTimeTicks;
+                    playback.Clock.Timeline = timeline;
                     if (ReferenceEquals(_active, playback))
                     {
                         WakeScheduler();
@@ -230,17 +282,37 @@ internal sealed class PlaybackSync(
             {
                 _scheduleChanged.Wait(0);
                 if (Plugin.Instance?.Configuration is { Enabled: true } config
-                    && _active is { Paused: false, Timeline: { } timeline } current)
+                    && _active is { } current)
                 {
-                    var (sceneIndex, wait) = NextLightUpdate(current, timeline, config.LightLeadMilliseconds, Stopwatch.GetTimestamp());
-                    delay = wait;
-                    if (sceneIndex is { } index)
+                    var now = Stopwatch.GetTimestamp();
+                    var calibration = current.Calibration;
+                    var remaining = calibration is null ? Timeout.InfiniteTimeSpan
+                        : CalibrationTimeout - Stopwatch.GetElapsedTime(calibration.ReportedAt, now);
+                    if (calibration is not null && remaining <= TimeSpan.Zero)
                     {
-                        current.LastSceneIndex = index;
-                        playback = current;
-                        scene = timeline[index];
-                        update = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                        _lightUpdate = update;
+                        current.Calibration = calibration = null;
+                    }
+
+                    var clock = calibration ?? current.Clock;
+                    if (clock is { Paused: false, Timeline: { } timeline })
+                    {
+                        var lead = calibration is null ? config.LightLeadMilliseconds : current.CalibrationLead;
+                        var freshness = calibration is null ? ProgressTimeout : CalibrationTimeout;
+                        var (sceneIndex, wait) = NextLightUpdate(current, clock, timeline, lead, freshness, now);
+                        delay = wait;
+                        if (sceneIndex is { } index)
+                        {
+                            clock.LastSceneIndex = index;
+                            playback = current;
+                            scene = timeline[index];
+                            update = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                            _lightUpdate = update;
+                        }
+                    }
+
+                    if (calibration is not null && (delay == Timeout.InfiniteTimeSpan || remaining < delay))
+                    {
+                        delay = TimeSpan.FromMilliseconds(Math.Ceiling(remaining.TotalMilliseconds));
                     }
                 }
             }
@@ -266,11 +338,12 @@ internal sealed class PlaybackSync(
         }
     }
 
-    private static (int? SceneIndex, TimeSpan Wait) NextLightUpdate(Playback playback, Scene[] timeline, int leadMilliseconds, long now)
+    private static (int? SceneIndex, TimeSpan Wait) NextLightUpdate(Playback playback, LightClock clock, Scene[] timeline,
+        int leadMilliseconds, TimeSpan freshness, long now)
     {
-        var position = playback.PositionAt(now);
-        var validFor = ProgressTimeout.Ticks - Stopwatch.GetElapsedTime(playback.ReportedAt, now).Ticks;
-        var lastPosition = playback.Duration is > 0 ? playback.Duration.Value - 1 : long.MaxValue;
+        var position = clock.PositionAt(now);
+        var validFor = freshness.Ticks - Stopwatch.GetElapsedTime(clock.ReportedAt, now).Ticks;
+        var lastPosition = clock.Duration is > 0 ? clock.Duration.Value - 1 : long.MaxValue;
         if (validFor <= 0 || position > lastPosition)
         {
             return (null, Timeout.InfiniteTimeSpan);
@@ -280,7 +353,7 @@ internal sealed class PlaybackSync(
             * TimeSpan.TicksPerMillisecond;
         var lookAhead = position + Math.Clamp(lead, -position, lastPosition - position);
         // A clock correction after we sent a scene early must not flash the preceding color.
-        var index = Math.Max(playback.LastSceneIndex, SceneIndexAt(timeline, lookAhead));
+        var index = Math.Max(clock.LastSceneIndex, SceneIndexAt(timeline, lookAhead));
         var retryIn = playback.Delivered.Values
             .Where(delivery => !delivery.Success)
             .Select(delivery => delivery.AttemptedAt is { } attempted
@@ -288,7 +361,7 @@ internal sealed class PlaybackSync(
                 : 0)
             .DefaultIfEmpty(long.MaxValue)
             .Min();
-        if (index != playback.LastSceneIndex || retryIn <= 0)
+        if (index != clock.LastSceneIndex || retryIn <= 0)
         {
             return (index, TimeSpan.Zero);
         }
@@ -380,21 +453,48 @@ internal sealed class PlaybackSync(
         public string? PlaySessionId { get; } = args.PlaySessionId;
         public string MediaSourceId { get; } = string.IsNullOrEmpty(args.MediaSourceId) ? video.Id.ToString("N") : args.MediaSourceId;
         public LightSettings Settings { get; } = settings;
-        public long Position { get; set; } = Math.Max(0, args.PlaybackPositionTicks ?? 0);
-        public long ReportedAt { get; set; } = Stopwatch.GetTimestamp();
-        public bool Paused { get; set; } = args.Session.PlayState?.IsPaused == true;
-        public long? Duration { get; set; }
-        public Scene[]? Timeline { get; set; }
-        public int LastSceneIndex { get; set; } = -1;
+        public LightClock Clock { get; } = new(Math.Max(0, args.PlaybackPositionTicks ?? 0), args.Session.PlayState?.IsPaused == true);
+        public LightClock? Calibration { get; set; }
+        public Guid CalibrationId { get; set; }
+        public int CalibrationLead { get; set; }
         public Dictionary<string, (Rgb Color, bool Success, long? AttemptedAt)> Delivered { get; } = new();
+        private readonly Guid _userId = args.Session.UserId;
+        private readonly string _deviceId = args.Session.DeviceId;
 
-        public long PositionAt(long now) => Paused
-            ? Position
-            : Position + Math.Min(long.MaxValue - Position, Stopwatch.GetElapsedTime(ReportedAt, now).Ticks);
+        public bool IsOwnedBy(Guid userId, string? deviceId) => userId == _userId && !string.IsNullOrEmpty(deviceId)
+            && string.Equals(deviceId, _deviceId, StringComparison.Ordinal);
 
         public bool Matches(PlaybackProgressEventArgs args) => SessionId == args.Session?.Id
             && (args.Item is null || Video.Id == args.Item.Id)
             && (string.IsNullOrEmpty(args.MediaSourceId) || string.Equals(MediaSourceId, args.MediaSourceId, StringComparison.OrdinalIgnoreCase))
             && (string.IsNullOrEmpty(PlaySessionId) || string.IsNullOrEmpty(args.PlaySessionId) || PlaySessionId == args.PlaySessionId);
+    }
+
+    private sealed class LightClock(long position, bool paused)
+    {
+        private long Position { get; set; } = position;
+        public long ReportedAt { get; private set; } = Stopwatch.GetTimestamp();
+        public bool Paused { get; private set; } = paused;
+        public long? Duration { get; set; }
+        public Scene[]? Timeline { get; set; }
+        public int LastSceneIndex { get; set; } = -1;
+
+        public long PositionAt(long now) => Paused
+            ? Position
+            : Position + Math.Min(long.MaxValue - Position, Stopwatch.GetElapsedTime(ReportedAt, now).Ticks);
+
+        public bool Report(long position, bool paused, long now)
+        {
+            var seek = position < Position || Math.Abs(position - PositionAt(now)) > TimeSpan.TicksPerSecond;
+            if (seek)
+            {
+                LastSceneIndex = -1;
+            }
+
+            Position = position;
+            Paused = paused;
+            ReportedAt = now;
+            return seek;
+        }
     }
 }

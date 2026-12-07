@@ -10,5 +10,6 @@
     <PackageReference Include="Jellyfin.Model" Version="12.4.0" ExcludeAssets="runtime" />
     <EmbeddedResource Include="Configuration.html" />
     <EmbeddedResource Include="Hue Sync Calibration.mp4" LogicalName="HueSync.Calibration.mp4" />
+    <EmbeddedResource Include="Player.js" LogicalName="HueSync.Player.js" />
   </ItemGroup>
 </Project>

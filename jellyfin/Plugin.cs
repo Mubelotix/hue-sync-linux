@@ -7,6 +7,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Plugins;
 using MediaBrowser.Model.Plugins;
 using MediaBrowser.Model.Serialization;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HueSync.Jellyfin;
@@ -45,6 +46,7 @@ public sealed class PluginServices : IPluginServiceRegistrator
     {
         services.AddSingleton<TimelineStore>();
         services.AddSingleton<HomeAssistant>();
+        services.AddTransient<IStartupFilter, PlayerStartup>();
         services.AddSingleton<PlaybackSync>();
         services.AddHostedService(provider => provider.GetRequiredService<PlaybackSync>());
         services.AddSingleton<IEventConsumer<PlaybackStartEventArgs>>(provider => provider.GetRequiredService<PlaybackSync>());
