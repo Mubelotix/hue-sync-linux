@@ -51,6 +51,21 @@ public sealed class PlayerController(IAuthorizationContext authorization) : Cont
     }
 
     [Authorize(Policy = Policies.RequiresElevation)]
+    [HttpPut("CalibrationLead")]
+    public async Task<IActionResult> SaveCalibrationLead([FromBody] CalibrationLead lead)
+    {
+        if (!Guid.TryParseExact(lead.Id, "N", out var calibrationId)
+            || lead.LeadMilliseconds is < -PluginConfiguration.MaxLightLeadMilliseconds or > PluginConfiguration.MaxLightLeadMilliseconds)
+        {
+            return BadRequest();
+        }
+
+        var caller = await authorization.GetAuthorizationInfo(HttpContext);
+        var entity = Sync.GetCalibrationEntity(caller.UserId, caller.DeviceId, calibrationId);
+        return entity is not null && Plugin.Instance?.SaveLightLead(entity, lead.LeadMilliseconds) == true ? NoContent() : Conflict();
+    }
+
+    [Authorize(Policy = Policies.RequiresElevation)]
     [HttpDelete("Calibration")]
     public async Task<IActionResult> EndCalibration([FromQuery] string id)
     {
@@ -76,4 +91,5 @@ public sealed record PlaybackLights(
     [property: JsonPropertyName("availableBulbs")] string[] AvailableBulbs,
     [property: JsonPropertyName("selectedBulbs")] string[] SelectedBulbs);
 public sealed record PlaybackLightSelection(Guid PlaybackId, bool Enabled, string[] SelectedBulbs);
-public sealed record CalibrationProgress(string Id, long PositionTicks, bool Paused, int LeadMilliseconds);
+public sealed record CalibrationProgress(string Id, string EntityId, long PositionTicks, bool Paused, int LeadMilliseconds);
+public sealed record CalibrationLead(string Id, int LeadMilliseconds);

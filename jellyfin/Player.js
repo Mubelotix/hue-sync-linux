@@ -104,9 +104,11 @@
                         <span class="hueSyncSectionTitle">Bulbs for this playback</span>
                     </div>
                 </div>
+                <div class="actionSheetScroller" data-calibration-bulbs hidden></div>
             </div>`;
 
         const controls = menu.querySelector('[data-controls]');
+        const calibrationBulbs = menu.querySelector('[data-calibration-bulbs]');
         const bulbs = menu.querySelector('[data-bulbs]');
         const status = menu.querySelector('[role=status]');
         const enabled = menuRow('Light sync', 'lightbulb', true);
@@ -188,7 +190,37 @@
         menu.focus();
 
         enabled.onclick = () => { void update(enabled, !state.enabled, state.selectedBulbs); };
-        calibration.onclick = () => { close(); void calibrate(button); };
+        function startCalibration(entity) {
+            close();
+            void calibrate(button, entity);
+        }
+
+        calibration.onclick = () => {
+            const selected = state.selectedBulbs;
+            if (selected.length === 1) {
+                startCalibration(selected[0]);
+                return;
+            }
+
+            const title = menu.querySelector('.actionSheetTitle');
+            const back = menuRow('Back', 'arrow_back');
+            back.onclick = () => {
+                title.textContent = 'Hue Sync';
+                calibrationBulbs.hidden = true;
+                controls.hidden = false;
+                calibration.focus();
+            };
+            calibrationBulbs.replaceChildren(back);
+            for (const entity of selected) {
+                const row = menuRow(entity, 'lightbulb');
+                row.onclick = () => startCalibration(entity);
+                calibrationBulbs.append(row);
+            }
+            title.textContent = 'Choose a bulb to calibrate';
+            controls.hidden = true;
+            calibrationBulbs.hidden = false;
+            back.focus();
+        };
 
         try {
             // Only administrators can save a calibration to the server's defaults.
@@ -216,7 +248,7 @@
         }
     }
 
-    async function calibrate(button) {
+    async function calibrate(button, entity) {
         if (activeDialog) return;
         const movie = playerVideo();
         if (!movie) return;
@@ -224,6 +256,7 @@
         const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
         const dialog = openDialog(`
             <h2>Hue Sync · Calibrate light timing</h2>
+            <p data-target></p>
             <video playsinline loop style="display:block;width:100%;aspect-ratio:16/9;background:#080808"></video>
             <p>Every click marks a color change. If the light changes late, increase the lead. If it changes early, decrease it.</p>
             <p>
@@ -238,6 +271,7 @@
         const movieWasPlaying = !movie.paused;
         movie.pause();
         const video = dialog.querySelector('video');
+        dialog.querySelector('[data-target]').textContent = 'Testing ' + entity;
         const output = dialog.querySelector('output');
         const status = dialog.querySelector('[role=status]');
         const save = dialog.querySelector('[data-save]');
@@ -261,6 +295,7 @@
                 method: 'PUT',
                 body: JSON.stringify({
                     id,
+                    entityId: entity,
                     positionTicks: Math.min(780000000, Math.round(video.currentTime * 10000000)),
                     paused: waiting || video.paused || video.seeking || video.ended,
                     leadMilliseconds: lead
@@ -305,10 +340,11 @@
             save.disabled = true;
             const value = lead;
             try {
-                const config = await window.ApiClient.getPluginConfiguration(pluginId);
-                config.LightLeadMilliseconds = value;
-                await window.ApiClient.updatePluginConfiguration(pluginId, config);
-                status.textContent = 'Saved lead: ' + value + ' ms';
+                const response = await api('CalibrationLead', {
+                    method: 'PUT', body: JSON.stringify({ id, leadMilliseconds: value })
+                });
+                if (!response.ok) throw new Error('Calibration save failed');
+                status.textContent = 'Saved ' + entity + ': ' + value + ' ms';
             } catch {
                 status.textContent = 'Could not save the lead.';
             } finally {
@@ -326,13 +362,14 @@
             ]);
             if (!alive) return;
             if (!response.ok) throw new Error('Calibration video unavailable');
-            lead = config.LightLeadMilliseconds ?? 0;
+            lead = config.LightTimings?.find(timing => timing.EntityId === entity)?.LeadMilliseconds
+                ?? config.LightLeadMilliseconds ?? 0;
             showLead();
             const data = await response.blob();
             if (!alive) return;
             pending = api('Calibration', {
                 method: 'PUT',
-                body: JSON.stringify({ id, positionTicks: 0, paused: true, leadMilliseconds: lead })
+                body: JSON.stringify({ id, entityId: entity, positionTicks: 0, paused: true, leadMilliseconds: lead })
             }).then(result => { entered = result.ok; }).catch(() => {}).finally(() => { pending = undefined; });
             await pending;
             if (!alive) return;

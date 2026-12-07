@@ -14,7 +14,7 @@ On the first play of a file, analysis runs in the background without delaying th
 
 In **Jellyfin Web**, the **Hue Sync** lightbulb next to the audio and subtitle controls lets you turn light sync on or off and choose which configured bulbs follow the current video. Turning sync off or deselecting a bulb leaves it at its last color. Playback changes do not change the server defaults.
 
-Administrators can choose **Calibrate light timing** from the same menu. The built-in test plays a click at each color change. Increase the lead if the light is late, or decrease it if the light is early. The 25 ms adjustments preview live; choose **Save lead** to use the result for regular playback. Other clients can use the manual lead setting in the Jellyfin dashboard.
+Administrators can choose **Calibrate light timing** from the same menu and select a bulb. The built-in test plays a click at each color change and updates just that bulb. Increase the lead if the light is late, or decrease it if the light is early. The 25 ms adjustments preview live; **Save lead** saves the timing for that bulb only. Every bulb uses its own timing during playback on any client. Bulbs without their own calibration use the default lead from the Jellyfin dashboard.
 
 The plugin is intended for local SDR video files. It does not analyze remote streams or Live TV, tone-map HDR, or see anything added on the client. Timing depends on the client reporting its position, pause, and stop to Jellyfin.
 

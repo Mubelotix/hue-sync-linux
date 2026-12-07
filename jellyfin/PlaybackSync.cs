@@ -34,7 +34,7 @@ internal sealed class PlaybackSync(
     private readonly Channel<Playback> _analysis = Channel.CreateUnbounded<Playback>(new() { SingleReader = true });
     private readonly SemaphoreSlim _scheduleChanged = new(0, 1);
     private Playback? _active;
-    private CancellationTokenSource? _lightUpdate;
+    private readonly Dictionary<string, LightUpdate> _lightUpdates = new(StringComparer.Ordinal);
 
     public Task OnEvent(PlaybackStartEventArgs args)
     {
@@ -56,7 +56,7 @@ internal sealed class PlaybackSync(
             try
             {
                 var playback = new Playback(video, args, LightSettings.Read(config));
-                _lightUpdate?.Cancel();
+                CancelLightUpdates();
                 _active = playback;
                 _analysis.Writer.TryWrite(playback);
                 WakeScheduler();
@@ -89,7 +89,7 @@ internal sealed class PlaybackSync(
                 var seek = clock.Report(position, args.IsPaused, now);
                 if (current.Calibration is null && (args.IsPaused || seek))
                 {
-                    _lightUpdate?.Cancel();
+                    CancelLightUpdates();
                 }
 
                 WakeScheduler();
@@ -128,17 +128,13 @@ internal sealed class PlaybackSync(
                 playback.BulbsToRefresh.UnionWith(playback.SyncEnabled ? bulbs.Except(playback.SelectedBulbs) : bulbs);
                 playback.SyncEnabled = selection.Enabled;
                 playback.SelectedBulbs = bulbs;
-                playback.Clock.LastSceneIndex = -1;
-                if (!selection.Enabled || bulbs.Count == 0)
+                playback.Clock.SceneIndices.Clear();
+                if (!selection.Enabled || playback.Calibration is not null && !bulbs.Contains(playback.CalibrationEntity))
                 {
                     playback.Calibration = null;
                 }
-                else if (playback.Calibration is { } calibration)
-                {
-                    calibration.LastSceneIndex = -1;
-                }
 
-                _lightUpdate?.Cancel();
+                CancelLightUpdates();
                 WakeScheduler();
             }
 
@@ -151,12 +147,13 @@ internal sealed class PlaybackSync(
         lock (_gate)
         {
             if (Plugin.Instance?.Configuration.Enabled != true || _active is not { SyncEnabled: true, SelectedBulbs.Count: > 0 } playback
-                || !playback.IsOwnedBy(userId, deviceId))
+                || !playback.IsOwnedBy(userId, deviceId) || !playback.SelectedBulbs.Contains(progress.EntityId))
             {
                 return false;
             }
 
-            if (playback.Calibration is not null && playback.CalibrationId != calibrationId)
+            if (playback.Calibration is not null
+                && (playback.CalibrationId != calibrationId || playback.CalibrationEntity != progress.EntityId))
             {
                 return false;
             }
@@ -164,24 +161,41 @@ internal sealed class PlaybackSync(
             if (playback.Calibration is null)
             {
                 playback.CalibrationId = calibrationId;
+                playback.CalibrationEntity = progress.EntityId;
                 playback.Calibration = new LightClock(0, true)
                 {
                     Timeline = CalibrationTimeline,
                     Duration = CalibrationDurationTicks,
                 };
-                playback.Clock.LastSceneIndex = -1;
-                _lightUpdate?.Cancel();
+                playback.Clock.SceneIndices.Clear();
+                CancelLightUpdates();
             }
 
             var seek = playback.Calibration.Report(progress.PositionTicks, progress.Paused, Stopwatch.GetTimestamp());
-            playback.CalibrationLead = progress.LeadMilliseconds;
+            if (playback.CalibrationLead != progress.LeadMilliseconds)
+            {
+                // A deliberate adjustment may put the test back before a cut we already previewed.
+                playback.CalibrationLead = progress.LeadMilliseconds;
+                playback.Calibration.SceneIndices.Clear();
+            }
             if (progress.Paused || seek)
             {
-                _lightUpdate?.Cancel();
+                CancelLightUpdates();
             }
 
             WakeScheduler();
             return true;
+        }
+    }
+
+    internal string? GetCalibrationEntity(Guid userId, string? deviceId, Guid calibrationId)
+    {
+        lock (_gate)
+        {
+            return _active is { Calibration: { } clock } playback && playback.CalibrationId == calibrationId
+                && playback.IsOwnedBy(userId, deviceId) && Stopwatch.GetElapsedTime(clock.ReportedAt) < CalibrationTimeout
+                ? playback.CalibrationEntity
+                : null;
         }
     }
 
@@ -193,7 +207,7 @@ internal sealed class PlaybackSync(
                 && playback.IsOwnedBy(userId, deviceId))
             {
                 playback.Calibration = null;
-                _lightUpdate?.Cancel();
+                CancelLightUpdates();
                 WakeScheduler();
             }
         }
@@ -228,8 +242,17 @@ internal sealed class PlaybackSync(
     private void ClearPlayback()
     {
         _active = null;
-        _lightUpdate?.Cancel();
+        CancelLightUpdates();
         WakeScheduler();
+    }
+
+    // Called with _gate held. Each bulb has at most one command in flight.
+    private void CancelLightUpdates()
+    {
+        foreach (var update in _lightUpdates.Values.ToArray())
+        {
+            update.Cancellation.Cancel();
+        }
     }
 
     // Called with _gate held. Multiple changes only require one new deadline calculation.
@@ -319,172 +342,166 @@ internal sealed class PlaybackSync(
 
     private async Task UpdateLightsAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        var ready = new List<LightUpdate>();
+        try
         {
-            Playback? playback = null;
-            Scene? scene = null;
-            IReadOnlySet<string>? bulbs = null;
-            CancellationTokenSource? update = null;
-            var delay = Timeout.InfiniteTimeSpan;
-            lock (_gate)
+            while (!stoppingToken.IsCancellationRequested)
             {
-                _scheduleChanged.Wait(0);
-                if (Plugin.Instance?.Configuration is { Enabled: true } config
-                    && _active is { SyncEnabled: true, SelectedBulbs.Count: > 0 } current)
-                {
-                    // The bulbs may have been changed outside Hue Sync while they were deselected or sync was off.
-                    foreach (var bulb in current.BulbsToRefresh)
-                    {
-                        current.Delivered.Remove(bulb);
-                    }
-                    current.BulbsToRefresh.Clear();
-
-                    var now = Stopwatch.GetTimestamp();
-                    var calibration = current.Calibration;
-                    var remaining = calibration is null ? Timeout.InfiniteTimeSpan
-                        : CalibrationTimeout - Stopwatch.GetElapsedTime(calibration.ReportedAt, now);
-                    if (calibration is not null && remaining <= TimeSpan.Zero)
-                    {
-                        current.Calibration = calibration = null;
-                    }
-
-                    var clock = calibration ?? current.Clock;
-                    if (clock is { Paused: false, Timeline: { } timeline })
-                    {
-                        var lead = calibration is null ? config.LightLeadMilliseconds : current.CalibrationLead;
-                        var freshness = calibration is null ? ProgressTimeout : CalibrationTimeout;
-                        var (sceneIndex, wait) = NextLightUpdate(current, clock, timeline, lead, freshness, now);
-                        delay = wait;
-                        if (sceneIndex is { } index)
-                        {
-                            clock.LastSceneIndex = index;
-                            playback = current;
-                            scene = timeline[index];
-                            bulbs = current.SelectedBulbs;
-                            update = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                            _lightUpdate = update;
-                        }
-                    }
-
-                    if (calibration is not null && (delay == Timeout.InfiniteTimeSpan || remaining < delay))
-                    {
-                        delay = TimeSpan.FromMilliseconds(Math.Ceiling(remaining.TotalMilliseconds));
-                    }
-                }
-            }
-
-            if (update is null)
-            {
-                await _scheduleChanged.WaitAsync(delay, stoppingToken);
-                continue;
-            }
-
-            try
-            {
-                await ApplySceneAsync(playback!, scene!, bulbs!, update.Token);
-            }
-            finally
-            {
+                var delay = Timeout.InfiniteTimeSpan;
                 lock (_gate)
                 {
-                    _lightUpdate = null;
-                    update.Dispose();
+                    _scheduleChanged.Wait(0);
+                    if (Plugin.Instance?.Configuration is { Enabled: true } config
+                        && _active is { SyncEnabled: true, SelectedBulbs.Count: > 0 } playback)
+                    {
+                        delay = ScheduleLights(playback, config, ready, stoppingToken);
+                    }
                 }
+
+                // A slow Home Assistant response for one bulb must not delay another bulb's deadline.
+                foreach (var update in ready)
+                {
+                    update.Completion = SendLightAsync(update);
+                }
+                ready.Clear();
+
+                await _scheduleChanged.WaitAsync(delay, stoppingToken);
             }
         }
+        finally
+        {
+            Task[] pending;
+            lock (_gate)
+            {
+                pending = _lightUpdates.Values.Select(update => update.Completion).ToArray();
+            }
+            await Task.WhenAll(pending);
+        }
     }
 
-    private static (int? SceneIndex, TimeSpan Wait) NextLightUpdate(Playback playback, LightClock clock, Scene[] timeline,
-        int leadMilliseconds, TimeSpan freshness, long now)
-    {
-        var position = clock.PositionAt(now);
-        var validFor = freshness.Ticks - Stopwatch.GetElapsedTime(clock.ReportedAt, now).Ticks;
-        var lastPosition = clock.Duration is > 0 ? clock.Duration.Value - 1 : long.MaxValue;
-        if (validFor <= 0 || position > lastPosition)
-        {
-            return (null, Timeout.InfiniteTimeSpan);
-        }
-
-        var lead = Math.Clamp(leadMilliseconds, -PluginConfiguration.MaxLightLeadMilliseconds, PluginConfiguration.MaxLightLeadMilliseconds)
-            * TimeSpan.TicksPerMillisecond;
-        var lookAhead = position + Math.Clamp(lead, -position, lastPosition - position);
-        // A clock correction after we sent a scene early must not flash the preceding color.
-        var index = Math.Max(clock.LastSceneIndex, SceneIndexAt(timeline, lookAhead));
-        var retryIn = playback.Delivered
-            .Where(delivery => !delivery.Value.Success && playback.SelectedBulbs.Contains(delivery.Key))
-            .Select(delivery => delivery.Value.AttemptedAt is { } attempted
-                ? RetryInterval.Ticks - Stopwatch.GetElapsedTime(attempted, now).Ticks
-                : 0)
-            .DefaultIfEmpty(long.MaxValue)
-            .Min();
-        if (index != clock.LastSceneIndex || retryIn <= 0)
-        {
-            return (index, TimeSpan.Zero);
-        }
-
-        var nextSceneIn = long.MaxValue;
-        if (index + 1 < timeline.Length && timeline[index + 1].PositionTicks <= lastPosition)
-        {
-            var nextPosition = timeline[index + 1].PositionTicks;
-            var deadline = nextPosition - Math.Max(lead, nextPosition - long.MaxValue);
-            nextSceneIn = deadline - position;
-        }
-        var nextAction = Math.Min(nextSceneIn, retryIn);
-        if (nextAction >= validFor || nextAction > lastPosition - position)
-        {
-            return (null, Timeout.InfiniteTimeSpan);
-        }
-
-        // Round up: the wait takes whole milliseconds and must not fire early.
-        return (null, TimeSpan.FromMilliseconds(Math.Ceiling((double)nextAction / TimeSpan.TicksPerMillisecond)));
-    }
-
-    private async Task ApplySceneAsync(Playback playback, Scene scene, IReadOnlySet<string> bulbs, CancellationToken cancellationToken)
+    private TimeSpan ScheduleLights(Playback playback, PluginConfiguration config, List<LightUpdate> ready, CancellationToken stoppingToken)
     {
         var now = Stopwatch.GetTimestamp();
-        var updates = new List<Task<(string Entity, Rgb Color, bool Success)>>();
+        var calibration = playback.Calibration;
+        if (calibration is not null && Stopwatch.GetElapsedTime(calibration.ReportedAt, now) >= CalibrationTimeout)
+        {
+            playback.Calibration = calibration = null;
+        }
+
+        var clock = calibration ?? playback.Clock;
+        var freshness = calibration is null ? ProgressTimeout : CalibrationTimeout;
+        var validFor = freshness.Ticks - Stopwatch.GetElapsedTime(clock.ReportedAt, now).Ticks;
+        var nextAction = calibration is null ? long.MaxValue : validFor;
+        var position = clock.PositionAt(now);
+        var lastPosition = clock.Duration is > 0 ? clock.Duration.Value - 1 : long.MaxValue;
+        if (clock is not { Paused: false, Timeline: { } timeline } || validFor <= 0 || position > lastPosition)
+        {
+            return ToDelay(nextAction);
+        }
+
         for (var index = 0; index < playback.Settings.Entities.Length; index++)
         {
             var entity = playback.Settings.Entities[index];
-            if (!bulbs.Contains(entity))
+            if (!playback.SelectedBulbs.Contains(entity) || _lightUpdates.ContainsKey(entity)
+                || (calibration is not null && entity != playback.CalibrationEntity))
             {
                 continue;
             }
 
-            var rgb = scene.Colors[index % scene.Colors.Length];
+            // Only clear a bulb's cached delivery once its last outstanding command has finished.
+            if (playback.BulbsToRefresh.Remove(entity))
+            {
+                playback.Delivered.Remove(entity);
+            }
+
+            var leadMilliseconds = calibration is null ? config.LeadFor(entity) : playback.CalibrationLead;
+            var lead = Math.Clamp(leadMilliseconds, -PluginConfiguration.MaxLightLeadMilliseconds, PluginConfiguration.MaxLightLeadMilliseconds)
+                * TimeSpan.TicksPerMillisecond;
+            var lookAhead = position + Math.Clamp(lead, -position, lastPosition - position);
+            // A clock correction after an early command must not flash this bulb's preceding color.
+            var sceneIndex = Math.Max(clock.SceneIndices.GetValueOrDefault(entity), SceneIndexAt(timeline, lookAhead));
+            clock.SceneIndices[entity] = sceneIndex;
+            var colors = timeline[sceneIndex].Colors;
+            var rgb = colors[index % colors.Length];
             var color = new Rgb(rgb[0], rgb[1], rgb[2]);
-            if (playback.Delivered.TryGetValue(entity, out var previous) && previous.Color == color
-                && (previous.Success || (previous.AttemptedAt is { } attempted && Stopwatch.GetElapsedTime(attempted, now) < RetryInterval)))
+            var retryIn = RetryAfter(playback, entity, color, now);
+            if (retryIn <= 0)
             {
+                var update = new LightUpdate(playback, entity, color, now, CancellationTokenSource.CreateLinkedTokenSource(stoppingToken));
+                _lightUpdates.Add(entity, update);
+                ready.Add(update);
                 continue;
             }
 
-            updates.Add(SendAsync(entity, color));
+            var nextSceneIn = long.MaxValue;
+            if (sceneIndex + 1 < timeline.Length && timeline[sceneIndex + 1].PositionTicks <= lastPosition)
+            {
+                var nextPosition = timeline[sceneIndex + 1].PositionTicks;
+                var deadline = nextPosition - Math.Max(lead, nextPosition - long.MaxValue);
+                nextSceneIn = deadline - position;
+            }
+
+            var next = Math.Min(nextSceneIn, retryIn);
+            if (next < validFor && next <= lastPosition - position)
+            {
+                nextAction = Math.Min(nextAction, next);
+            }
         }
 
-        foreach (var result in await Task.WhenAll(updates))
+        return ToDelay(nextAction);
+    }
+
+    private static long RetryAfter(Playback playback, string entity, Rgb color, long now)
+    {
+        if (!playback.Delivered.TryGetValue(entity, out var previous) || previous.Color != color)
         {
-            // After a canceled request, its final state is unknown: allow the next active scene to overwrite it.
-            playback.Delivered[result.Entity] = (result.Color, result.Success, cancellationToken.IsCancellationRequested ? null : now);
+            return 0;
         }
 
-        async Task<(string Entity, Rgb Color, bool Success)> SendAsync(string entity, Rgb color)
+        if (previous.Success)
         {
-            try
+            return long.MaxValue;
+        }
+
+        return previous.AttemptedAt is { } attempted ? RetryInterval.Ticks - Stopwatch.GetElapsedTime(attempted, now).Ticks : 0;
+    }
+
+    // The timer takes whole milliseconds; round up so we do not send before the deadline.
+    private static TimeSpan ToDelay(long ticks) => ticks == long.MaxValue ? Timeout.InfiniteTimeSpan
+        : TimeSpan.FromMilliseconds(Math.Ceiling((double)ticks / TimeSpan.TicksPerMillisecond));
+
+    private async Task SendLightAsync(LightUpdate update)
+    {
+        var success = false;
+        try
+        {
+            await lights.SetLightAsync(update.Playback.Settings, update.Entity, update.Color, update.Cancellation.Token);
+            success = true;
+        }
+        catch (OperationCanceledException) when (update.Cancellation.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Hue Sync could not update {Entity}", update.Entity);
+        }
+        finally
+        {
+            lock (_gate)
             {
-                await lights.SetLightAsync(playback.Settings, entity, color, cancellationToken);
-                return (entity, color, true);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return (entity, color, false);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
-            {
-                logger.LogWarning(ex, "Hue Sync could not update {Entity}", entity);
-                return (entity, color, false);
+                // An accepted command can finish despite cancellation, so allow a subsequent update to overwrite it.
+                var canceled = update.Cancellation.IsCancellationRequested;
+                update.Playback.Delivered[update.Entity] = (update.Color, success && !canceled, canceled ? null : update.AttemptedAt);
+                _lightUpdates.Remove(update.Entity);
+                update.Cancellation.Dispose();
+                WakeScheduler();
             }
         }
+    }
+
+    private sealed record LightUpdate(Playback Playback, string Entity, Rgb Color, long AttemptedAt, CancellationTokenSource Cancellation)
+    {
+        public Task Completion { get; set; } = Task.CompletedTask;
     }
 
     private static int SceneIndexAt(Scene[] timeline, long ticks)
@@ -521,6 +538,7 @@ internal sealed class PlaybackSync(
         public LightClock Clock { get; } = new(Math.Max(0, args.PlaybackPositionTicks ?? 0), args.Session.PlayState?.IsPaused == true);
         public LightClock? Calibration { get; set; }
         public Guid CalibrationId { get; set; }
+        public string CalibrationEntity { get; set; } = "";
         public int CalibrationLead { get; set; }
         public Dictionary<string, (Rgb Color, bool Success, long? AttemptedAt)> Delivered { get; } = new();
         private readonly Guid _userId = args.Session.UserId;
@@ -545,7 +563,7 @@ internal sealed class PlaybackSync(
         public bool Paused { get; private set; } = paused;
         public long? Duration { get; set; }
         public Scene[]? Timeline { get; set; }
-        public int LastSceneIndex { get; set; } = -1;
+        public Dictionary<string, int> SceneIndices { get; } = new(StringComparer.Ordinal);
 
         public long PositionAt(long now) => Paused
             ? Position
@@ -556,7 +574,7 @@ internal sealed class PlaybackSync(
             var seek = position < Position || Math.Abs(position - PositionAt(now)) > TimeSpan.TicksPerSecond;
             if (seek)
             {
-                LastSceneIndex = -1;
+                SceneIndices.Clear();
             }
 
             Position = position;

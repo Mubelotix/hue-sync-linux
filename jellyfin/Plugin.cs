@@ -14,6 +14,8 @@ namespace HueSync.Jellyfin;
 
 public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
+    private readonly Lock _settingsGate = new();
+
     public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer) : base(applicationPaths, xmlSerializer)
     {
         Instance = this;
@@ -25,6 +27,38 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     internal static Plugin? Instance { get; private set; }
 
+    public override void UpdateConfiguration(BasePluginConfiguration configuration)
+    {
+        lock (_settingsGate)
+        {
+            base.UpdateConfiguration(configuration);
+        }
+    }
+
+    internal bool SaveLightLead(string entity, int milliseconds)
+    {
+        lock (_settingsGate)
+        {
+            var config = Configuration;
+            if (!config.Enabled || !config.LightEntities.Split(',', StringSplitOptions.TrimEntries).Contains(entity, StringComparer.Ordinal))
+            {
+                return false;
+            }
+
+            base.UpdateConfiguration(new PluginConfiguration
+            {
+                Enabled = config.Enabled,
+                HomeAssistantUrl = config.HomeAssistantUrl,
+                LightEntities = config.LightEntities,
+                DeviceId = config.DeviceId,
+                LightLeadMilliseconds = config.LightLeadMilliseconds,
+                LightTimings = [.. (config.LightTimings ?? []).Where(timing => timing.EntityId != entity),
+                    new LightTiming { EntityId = entity, LeadMilliseconds = milliseconds }],
+            });
+            return true;
+        }
+    }
+
     public IEnumerable<PluginPageInfo> GetPages() =>
         [new() { Name = "HueSync", EmbeddedResourcePath = "HueSync.Jellyfin.Configuration.html" }];
 }
@@ -35,9 +69,19 @@ public sealed class PluginConfiguration : BasePluginConfiguration
 
     public bool Enabled { get; set; }
     public int LightLeadMilliseconds { get; set; }
+    public LightTiming[] LightTimings { get; set; } = [];
     public string HomeAssistantUrl { get; set; } = "";
     public string LightEntities { get; set; } = "";
     public string DeviceId { get; set; } = "";
+
+    internal int LeadFor(string entity) => LightTimings?.FirstOrDefault(timing => timing.EntityId == entity)?.LeadMilliseconds
+        ?? LightLeadMilliseconds;
+}
+
+public sealed class LightTiming
+{
+    public string EntityId { get; set; } = "";
+    public int LeadMilliseconds { get; set; }
 }
 
 public sealed class PluginServices : IPluginServiceRegistrator

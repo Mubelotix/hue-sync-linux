@@ -27,9 +27,9 @@
                         <div class="fieldDescription">Copy the ID from Dashboard → Devices. Leave blank to allow the first active video session to use the lights.</div>
                     </div>
                     <div class="inputContainer">
-                        <label class="inputLabel inputLabelUnfocused" for="HueSyncLead">Light lead time (ms)</label>
+                        <label class="inputLabel inputLabelUnfocused" for="HueSyncLead">Default light lead time (ms)</label>
                         <input is="emby-input" id="HueSyncLead" type="number" min="-5000" max="5000" step="1" required />
-                        <div class="fieldDescription">Positive values send commands before the cut; negative values delay them.</div>
+                        <div class="fieldDescription">Used for bulbs without their own calibration. Positive values send commands before the cut; negative values delay them.</div>
                     </div>
                     <button is="emby-button" type="submit" class="raised button-submit block">Save</button>
                 </form>
