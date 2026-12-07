@@ -4,6 +4,36 @@
     const pluginId = '40328a87-83cf-41e6-bb91-d06352734703';
     const scriptUrl = document.currentScript.src;
     let activeDialog;
+    let activeMenu;
+
+    const styles = document.createElement('style');
+    styles.textContent = `
+        .hueSyncMenu {
+            position: fixed;
+            inset: auto;
+            margin: 0;
+            padding: 0;
+            border: 0;
+            border-radius: .4em;
+            width: min(19rem, calc(100vw - 24px));
+            overflow-y: auto;
+            background: var(--jf-palette-background-default, #101010);
+            color: var(--jf-palette-text-primary, #fff);
+            box-shadow: 0 .4rem 1.25rem #0008;
+        }
+        .hueSyncMenu [hidden] { display: none !important; }
+        .hueSyncMenu .actionSheetTitle { font-size: 1.25em; }
+        .hueSyncMenu .hueSyncSectionTitle {
+            display: block;
+            padding: .5em .75rem;
+            font-size: .85em;
+            color: var(--jf-palette-text-secondary, #bbb);
+        }
+        .hueSyncMenu [aria-pressed="false"] .check { visibility: hidden; }
+        .hueSyncMenu [role="status"]:empty { display: none; }
+        .videoOsdBottom.hueSyncMenuOpen { display: flex !important; opacity: 1; }
+    `;
+    document.head.append(styles);
 
     function api(path, options = {}) {
         const headers = {};
@@ -15,16 +45,184 @@
         });
     }
 
-    async function calibrate(button) {
-        if (activeDialog) return;
-        const movie = document.querySelector('.htmlvideoplayer video, video.htmlvideoplayer, .videoPlayerContainer video');
-        if (!movie) return;
+    function playerVideo() {
+        return document.querySelector('.htmlvideoplayer video, video.htmlvideoplayer, .videoPlayerContainer video');
+    }
 
-        const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    function openDialog(content) {
         const dialog = document.createElement('dialog');
         activeDialog = dialog;
         dialog.style.cssText = 'background:#202020;color:#fff;border:1px solid #666;border-radius:8px;width:min(34rem,85vw);padding:1.2rem;box-shadow:0 0 0 100vmax #0009';
-        dialog.innerHTML = `
+        dialog.innerHTML = content;
+        (document.fullscreenElement ?? document.body).append(dialog);
+        dialog.showModal();
+        return dialog;
+    }
+
+    function menuRow(label, icon, hasAside = false) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'emby-button listItem listItem-button actionSheetMenuItem';
+        row.innerHTML = `
+            <span class="actionsheetMenuItemIcon listItemIcon listItemIcon-transparent material-icons" aria-hidden="true"></span>
+            <span class="listItemBody actionsheetListItemBody">
+                <span class="listItemBodyText actionSheetItemText"></span>
+            </span>`;
+        row.querySelector('.material-icons').classList.add(icon);
+        row.querySelector('.actionSheetItemText').textContent = label;
+        if (hasAside) {
+            const aside = document.createElement('span');
+            aside.className = 'listItemAside actionSheetItemAsideText';
+            row.append(aside);
+        }
+        return row;
+    }
+
+    async function openMenu(button) {
+        if (activeDialog) return;
+        if (activeMenu) {
+            const sameButton = activeMenu.button === button;
+            activeMenu.close();
+            if (sameButton) return;
+        }
+        const movie = playerVideo();
+        if (!movie) return;
+
+        const menu = document.createElement('div');
+        menu.className = 'dialog actionSheet actionsheet-not-fullscreen hueSyncMenu';
+        menu.setAttribute('popover', 'auto');
+        menu.setAttribute('role', 'dialog');
+        menu.setAttribute('aria-labelledby', 'hueSyncMenuTitle');
+        menu.tabIndex = -1;
+        menu.innerHTML = `
+            <div class="actionSheetContent">
+                <h2 class="actionSheetTitle" id="hueSyncMenuTitle">Hue Sync</h2>
+                <p class="actionSheetText" role="status">Loading lights…</p>
+                <div class="actionSheetScroller" data-controls hidden>
+                    <div data-bulbs role="group" aria-label="Bulbs for this playback">
+                        <div class="actionsheetDivider" aria-hidden="true"></div>
+                        <span class="hueSyncSectionTitle">Bulbs for this playback</span>
+                    </div>
+                </div>
+            </div>`;
+
+        const controls = menu.querySelector('[data-controls]');
+        const bulbs = menu.querySelector('[data-bulbs]');
+        const status = menu.querySelector('[role=status]');
+        const enabled = menuRow('Light sync', 'lightbulb', true);
+        const calibration = menuRow('Calibrate light timing', 'tune');
+        calibration.hidden = true;
+        controls.prepend(enabled);
+        controls.append(calibration);
+        const bulbRows = new Map();
+        const toolbar = button.closest('.videoOsdBottom');
+        const listeners = new AbortController();
+        let state;
+
+        function position() {
+            const anchor = button.getBoundingClientRect();
+            const right = Math.min(innerWidth - anchor.right, innerWidth - menu.offsetWidth - 12);
+            menu.style.right = Math.max(12, right) + 'px';
+            menu.style.bottom = Math.max(12, innerHeight - anchor.top + 8) + 'px';
+            menu.style.maxHeight = Math.max(80, anchor.top - 20) + 'px';
+        }
+
+        function close() {
+            if (activeMenu?.menu !== menu) return;
+            activeMenu = undefined;
+            listeners.abort();
+            toolbar?.classList.remove('hueSyncMenuOpen');
+            button.setAttribute('aria-expanded', 'false');
+            menu.remove();
+        }
+
+        function render() {
+            enabled.setAttribute('aria-pressed', String(state.enabled));
+            enabled.querySelector('.listItemAside').textContent = state.enabled ? 'On' : 'Off';
+            const selected = new Set(state.selectedBulbs);
+            for (const [entity, row] of bulbRows) row.setAttribute('aria-pressed', String(selected.has(entity)));
+            calibration.disabled = !state.enabled || selected.size === 0;
+        }
+
+        async function update(row, syncEnabled, selection) {
+            const rows = [enabled, ...bulbRows.values(), calibration];
+            for (const control of rows) control.disabled = true;
+            status.textContent = 'Applying…';
+            try {
+                const response = await api('PlaybackLights', {
+                    method: 'PUT',
+                    body: JSON.stringify({
+                        playbackId: state.playbackId,
+                        enabled: syncEnabled,
+                        selectedBulbs: selection
+                    })
+                });
+                if (!response.ok) throw new Error('Playback lights unavailable');
+                state = await response.json();
+                status.textContent = '';
+            } catch {
+                status.textContent = 'Could not change the lights. If playback changed, reopen this menu.';
+            } finally {
+                for (const control of rows) control.disabled = false;
+                render();
+                if (menu.matches(':popover-open')) row.focus();
+            }
+        }
+
+        activeMenu = { menu, button, movie, close };
+        menu.addEventListener('toggle', event => { if (event.newState === 'closed') close(); });
+        menu.addEventListener('keydown', event => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+            button.focus();
+        });
+        movie.addEventListener('ended', close, { signal: listeners.signal });
+        window.addEventListener('resize', position, { signal: listeners.signal });
+        toolbar?.classList.add('hueSyncMenuOpen');
+        button.setAttribute('aria-expanded', 'true');
+        (document.fullscreenElement ?? document.body).append(menu);
+        menu.showPopover({ source: button });
+        position();
+        menu.focus();
+
+        enabled.onclick = () => { void update(enabled, !state.enabled, state.selectedBulbs); };
+        calibration.onclick = () => { close(); void calibrate(button); };
+
+        try {
+            // Only administrators can save a calibration to the server's defaults.
+            void window.ApiClient.getCurrentUser().then(user => {
+                calibration.hidden = !user.Policy?.IsAdministrator;
+            }).catch(() => {});
+            const response = await api('PlaybackLights');
+            if (!response.ok) throw new Error('Playback lights unavailable');
+            state = await response.json();
+            for (const entity of state.availableBulbs) {
+                const row = menuRow(entity, 'check');
+                row.onclick = () => {
+                    const selected = new Set(state.selectedBulbs);
+                    if (!selected.delete(entity)) selected.add(entity);
+                    void update(row, state.enabled, [...selected]);
+                };
+                bulbs.append(row);
+                bulbRows.set(entity, row);
+            }
+            render();
+            controls.hidden = false;
+            status.textContent = '';
+        } catch {
+            status.textContent = 'Hue Sync is unavailable for this playback. Check the Hue Sync device and bulb settings.';
+        }
+    }
+
+    async function calibrate(button) {
+        if (activeDialog) return;
+        const movie = playerVideo();
+        if (!movie) return;
+
+        const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+        const dialog = openDialog(`
             <h2>Hue Sync · Calibrate light timing</h2>
             <video playsinline loop style="display:block;width:100%;aspect-ratio:16/9;background:#080808"></video>
             <p>Every click marks a color change. If the light changes late, increase the lead. If it changes early, decrease it.</p>
@@ -35,9 +233,7 @@
             </p>
             <p role="status">Loading calibration…</p>
             <button class="emby-button raised button-submit" type="button" data-save disabled>Save lead</button>
-            <button class="emby-button raised" type="button" data-close>Close</button>`;
-        (document.fullscreenElement ?? document.body).append(dialog);
-        dialog.showModal();
+            <button class="emby-button raised" type="button" data-close>Close</button>`);
 
         const movieWasPlaying = !movie.paused;
         movie.pause();
@@ -161,15 +357,18 @@
     }
 
     function addPlayerButton() {
+        if (activeMenu && (!activeMenu.movie.isConnected || !activeMenu.button.isConnected)) activeMenu.close();
         for (const audio of document.querySelectorAll('button.btnAudio')) {
             if (audio.parentElement.querySelector('.hueSyncPlayerButton')) continue;
             const button = document.createElement('button');
             button.className = 'hueSyncPlayerButton paper-icon-button-light autoSize';
             button.type = 'button';
-            button.title = 'Hue Sync light timing';
+            button.title = 'Hue Sync lighting';
             button.setAttribute('aria-label', button.title);
+            button.setAttribute('aria-haspopup', 'dialog');
+            button.setAttribute('aria-expanded', 'false');
             button.innerHTML = '<span class="xlargePaperIconButton material-icons lightbulb" aria-hidden="true"></span>';
-            button.onclick = () => { void calibrate(button); };
+            button.onclick = () => { void openMenu(button); };
             audio.after(button);
         }
     }

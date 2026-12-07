@@ -99,11 +99,58 @@ internal sealed class PlaybackSync(
         return Task.CompletedTask;
     }
 
+    internal PlaybackLights? GetPlaybackLights(Guid userId, string? deviceId)
+    {
+        lock (_gate)
+        {
+            return _active is { } playback && playback.IsOwnedBy(userId, deviceId) ? playback.GetLights() : null;
+        }
+    }
+
+    internal PlaybackLights? SetPlaybackLights(Guid userId, string? deviceId, PlaybackLightSelection selection)
+    {
+        lock (_gate)
+        {
+            if (_active is not { } playback || playback.ControlsId != selection.PlaybackId
+                || !playback.IsOwnedBy(userId, deviceId))
+            {
+                return null;
+            }
+
+            var bulbs = selection.SelectedBulbs.ToHashSet(StringComparer.Ordinal);
+            if (!bulbs.IsSubsetOf(playback.Settings.Entities))
+            {
+                return null;
+            }
+
+            if (playback.SyncEnabled != selection.Enabled || !bulbs.SetEquals(playback.SelectedBulbs))
+            {
+                playback.BulbsToRefresh.UnionWith(playback.SyncEnabled ? bulbs.Except(playback.SelectedBulbs) : bulbs);
+                playback.SyncEnabled = selection.Enabled;
+                playback.SelectedBulbs = bulbs;
+                playback.Clock.LastSceneIndex = -1;
+                if (!selection.Enabled || bulbs.Count == 0)
+                {
+                    playback.Calibration = null;
+                }
+                else if (playback.Calibration is { } calibration)
+                {
+                    calibration.LastSceneIndex = -1;
+                }
+
+                _lightUpdate?.Cancel();
+                WakeScheduler();
+            }
+
+            return playback.GetLights();
+        }
+    }
+
     internal bool ReportCalibration(Guid userId, string? deviceId, Guid calibrationId, CalibrationProgress progress)
     {
         lock (_gate)
         {
-            if (Plugin.Instance?.Configuration.Enabled != true || _active is not { } playback
+            if (Plugin.Instance?.Configuration.Enabled != true || _active is not { SyncEnabled: true, SelectedBulbs.Count: > 0 } playback
                 || !playback.IsOwnedBy(userId, deviceId))
             {
                 return false;
@@ -276,14 +323,22 @@ internal sealed class PlaybackSync(
         {
             Playback? playback = null;
             Scene? scene = null;
+            IReadOnlySet<string>? bulbs = null;
             CancellationTokenSource? update = null;
             var delay = Timeout.InfiniteTimeSpan;
             lock (_gate)
             {
                 _scheduleChanged.Wait(0);
                 if (Plugin.Instance?.Configuration is { Enabled: true } config
-                    && _active is { } current)
+                    && _active is { SyncEnabled: true, SelectedBulbs.Count: > 0 } current)
                 {
+                    // The bulbs may have been changed outside Hue Sync while they were deselected or sync was off.
+                    foreach (var bulb in current.BulbsToRefresh)
+                    {
+                        current.Delivered.Remove(bulb);
+                    }
+                    current.BulbsToRefresh.Clear();
+
                     var now = Stopwatch.GetTimestamp();
                     var calibration = current.Calibration;
                     var remaining = calibration is null ? Timeout.InfiniteTimeSpan
@@ -305,6 +360,7 @@ internal sealed class PlaybackSync(
                             clock.LastSceneIndex = index;
                             playback = current;
                             scene = timeline[index];
+                            bulbs = current.SelectedBulbs;
                             update = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                             _lightUpdate = update;
                         }
@@ -325,7 +381,7 @@ internal sealed class PlaybackSync(
 
             try
             {
-                await ApplySceneAsync(playback!, scene!, update.Token);
+                await ApplySceneAsync(playback!, scene!, bulbs!, update.Token);
             }
             finally
             {
@@ -354,9 +410,9 @@ internal sealed class PlaybackSync(
         var lookAhead = position + Math.Clamp(lead, -position, lastPosition - position);
         // A clock correction after we sent a scene early must not flash the preceding color.
         var index = Math.Max(clock.LastSceneIndex, SceneIndexAt(timeline, lookAhead));
-        var retryIn = playback.Delivered.Values
-            .Where(delivery => !delivery.Success)
-            .Select(delivery => delivery.AttemptedAt is { } attempted
+        var retryIn = playback.Delivered
+            .Where(delivery => !delivery.Value.Success && playback.SelectedBulbs.Contains(delivery.Key))
+            .Select(delivery => delivery.Value.AttemptedAt is { } attempted
                 ? RetryInterval.Ticks - Stopwatch.GetElapsedTime(attempted, now).Ticks
                 : 0)
             .DefaultIfEmpty(long.MaxValue)
@@ -383,13 +439,18 @@ internal sealed class PlaybackSync(
         return (null, TimeSpan.FromMilliseconds(Math.Ceiling((double)nextAction / TimeSpan.TicksPerMillisecond)));
     }
 
-    private async Task ApplySceneAsync(Playback playback, Scene scene, CancellationToken cancellationToken)
+    private async Task ApplySceneAsync(Playback playback, Scene scene, IReadOnlySet<string> bulbs, CancellationToken cancellationToken)
     {
         var now = Stopwatch.GetTimestamp();
         var updates = new List<Task<(string Entity, Rgb Color, bool Success)>>();
         for (var index = 0; index < playback.Settings.Entities.Length; index++)
         {
             var entity = playback.Settings.Entities[index];
+            if (!bulbs.Contains(entity))
+            {
+                continue;
+            }
+
             var rgb = scene.Colors[index % scene.Colors.Length];
             var color = new Rgb(rgb[0], rgb[1], rgb[2]);
             if (playback.Delivered.TryGetValue(entity, out var previous) && previous.Color == color
@@ -453,6 +514,10 @@ internal sealed class PlaybackSync(
         public string? PlaySessionId { get; } = args.PlaySessionId;
         public string MediaSourceId { get; } = string.IsNullOrEmpty(args.MediaSourceId) ? video.Id.ToString("N") : args.MediaSourceId;
         public LightSettings Settings { get; } = settings;
+        public Guid ControlsId { get; } = Guid.NewGuid();
+        public bool SyncEnabled { get; set; } = true;
+        public IReadOnlySet<string> SelectedBulbs { get; set; } = settings.Entities.ToHashSet(StringComparer.Ordinal);
+        public HashSet<string> BulbsToRefresh { get; } = new(StringComparer.Ordinal);
         public LightClock Clock { get; } = new(Math.Max(0, args.PlaybackPositionTicks ?? 0), args.Session.PlayState?.IsPaused == true);
         public LightClock? Calibration { get; set; }
         public Guid CalibrationId { get; set; }
@@ -460,6 +525,9 @@ internal sealed class PlaybackSync(
         public Dictionary<string, (Rgb Color, bool Success, long? AttemptedAt)> Delivered { get; } = new();
         private readonly Guid _userId = args.Session.UserId;
         private readonly string _deviceId = args.Session.DeviceId;
+
+        public PlaybackLights GetLights() => new(ControlsId, SyncEnabled, Settings.Entities,
+            Settings.Entities.Where(SelectedBulbs.Contains).ToArray());
 
         public bool IsOwnedBy(Guid userId, string? deviceId) => userId == _userId && !string.IsNullOrEmpty(deviceId)
             && string.Equals(deviceId, _deviceId, StringComparison.Ordinal);

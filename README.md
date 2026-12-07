@@ -12,7 +12,9 @@ Hue Sync runs on **Jellyfin 12.4 in Linux Docker (amd64 or arm64)**. It works wi
 
 On the first play of a file, analysis runs in the background without delaying the video. Lights hold their current state until the **whole file** has been analyzed. Analysis continues if playback stops; future plays reuse the saved timeline in Jellyfin's cache (`/cache/hue-sync` in the official Docker image). Keep `/cache` on a persistent volume to retain it across container replacements. Pausing and stopping leave the lights at their last color; resuming or seeking uses the current playback position. Any light command already accepted by Home Assistant can still finish as the playback event arrives.
 
-To tune the timing, sign into **Jellyfin Web** as an administrator on the configured device, start a video, and choose the **Hue Sync** lightbulb next to the audio and subtitle controls. The built-in test plays a click at each color change. Increase the lead if the light is late, or decrease it if the light is early. The 25 ms adjustments preview live; choose **Save lead** to use the result for regular playback. Other clients can use the manual lead setting in the Jellyfin dashboard.
+In **Jellyfin Web**, the **Hue Sync** lightbulb next to the audio and subtitle controls lets you turn light sync on or off and choose which configured bulbs follow the current video. Turning sync off or deselecting a bulb leaves it at its last color. Playback changes do not change the server defaults.
+
+Administrators can choose **Calibrate light timing** from the same menu. The built-in test plays a click at each color change. Increase the lead if the light is late, or decrease it if the light is early. The 25 ms adjustments preview live; choose **Save lead** to use the result for regular playback. Other clients can use the manual lead setting in the Jellyfin dashboard.
 
 The plugin is intended for local SDR video files. It does not analyze remote streams or Live TV, tone-map HDR, or see anything added on the client. Timing depends on the client reporting its position, pause, and stop to Jellyfin.
 
