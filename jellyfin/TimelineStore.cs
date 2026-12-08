@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.MediaEncoding;
@@ -15,7 +16,8 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    public async Task<Scene[]> LoadOrAnalyzeAsync(string path, int streamIndex, CancellationToken cancellationToken)
+    public async Task<Scene[]> LoadOrAnalyzeAsync(string path, int streamIndex, long? duration, Action<int> progress,
+        CancellationToken cancellationToken)
     {
         var source = new FileInfo(path);
         // Change the cache version when the analysis or timeline format changes.
@@ -36,7 +38,7 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
         }
 
         logger.LogInformation("Analyzing HomeAssistant Lights scenes in {File}", source.Name);
-        var timeline = await AnalyzeAsync(source.FullName, streamIndex, cancellationToken);
+        var timeline = await AnalyzeAsync(source.FullName, streamIndex, duration, progress, cancellationToken);
         var current = new FileInfo(path);
         if (current.Length != source.Length || current.LastWriteTimeUtc != source.LastWriteTimeUtc)
         {
@@ -77,7 +79,8 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
         return timeline;
     }
 
-    private async Task<Scene[]> AnalyzeAsync(string path, int streamIndex, CancellationToken cancellationToken)
+    private async Task<Scene[]> AnalyzeAsync(string path, int streamIndex, long? duration, Action<int> progress,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var architecture = RuntimeInformation.ProcessArchitecture switch
@@ -103,12 +106,20 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
-            ArgumentList = { encoder.EncoderPath, path, streamIndex.ToString(CultureInfo.InvariantCulture) },
+            ArgumentList =
+            {
+                encoder.EncoderPath, path, streamIndex.ToString(CultureInfo.InvariantCulture),
+                Math.Max(0, duration ?? 0).ToString(CultureInfo.InvariantCulture),
+            },
         };
         startInfo.Environment.Remove("HA_TOKEN");
         startInfo.Environment.Remove("HA_TOKEN_FILE");
         using var process = Process.Start(startInfo) ?? throw new IOException("Could not start the scene analyzer");
-        var errors = process.StandardError.ReadToEndAsync();
+        if (duration is > 0)
+        {
+            progress(0);
+        }
+        var errors = ReadDiagnosticsAsync(process.StandardError, progress);
         try
         {
             // Read the two pipes concurrently, then check the exit code before accepting output.
@@ -141,6 +152,27 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
             await process.WaitForExitAsync();
             await errors;
         }
+    }
+
+    private static async Task<string> ReadDiagnosticsAsync(StreamReader stream, Action<int> progress)
+    {
+        const string prefix = "analysis-progress:";
+        var diagnostics = new StringBuilder();
+        while (await stream.ReadLineAsync() is { } line)
+        {
+            if (line.StartsWith(prefix, StringComparison.Ordinal)
+                && int.TryParse(line.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out var percent)
+                && percent is >= 0 and < 100)
+            {
+                progress(percent);
+            }
+            else if (diagnostics.Length < 8192)
+            {
+                diagnostics.AppendLine(line[..Math.Min(line.Length, 8192 - diagnostics.Length)]);
+            }
+        }
+
+        return diagnostics.ToString();
     }
 
     private static async Task<Scene[]> ReadTimelineAsync(Stream stream, CancellationToken cancellationToken)

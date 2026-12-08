@@ -28,21 +28,63 @@ struct Scene {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [ffmpeg, file, stream_index] = args.as_slice() else {
-        anyhow::bail!("Usage: hue-scene-analyzer FFMPEG MEDIA_FILE VIDEO_STREAM_INDEX");
+    let (ffmpeg, file, stream_index, duration) = match args.as_slice() {
+        [ffmpeg, file, stream_index] => (ffmpeg, file, stream_index, None),
+        [ffmpeg, file, stream_index, duration] => (
+            ffmpeg,
+            file,
+            stream_index,
+            Some(
+                duration
+                    .to_str()
+                    .context("Invalid duration")?
+                    .parse::<u64>()?,
+            ),
+        ),
+        _ => anyhow::bail!(
+            "Usage: hue-scene-analyzer FFMPEG MEDIA_FILE VIDEO_STREAM_INDEX [DURATION_TICKS]"
+        ),
     };
     let stream_index: u32 = stream_index
         .to_str()
         .context("Invalid video stream index")?
         .parse()?;
-    let (scores, samples) = with_frames(ffmpeg, file, stream_index, score_frames)?;
+    let mut last_percent = 0;
+    let mut report = |done: u64, total: u64, start: u64, span: u64| {
+        if duration.is_some() && total > 0 {
+            let percent = start + done.min(total).saturating_mul(span) / total;
+            if percent > last_percent {
+                eprintln!("analysis-progress:{percent}");
+                last_percent = percent;
+            }
+        }
+    };
+    let (scores, samples) = with_frames(ffmpeg, file, stream_index, |frames| {
+        score_frames(frames, |processed| {
+            report(
+                processed as u64 * SAMPLE_TICKS,
+                duration.unwrap_or(0),
+                0,
+                90,
+            );
+        })
+    })?;
     ensure!(!scores.is_empty(), "FFmpeg produced no usable video frames");
     let selected = select_scenes(&scores);
-    let timeline = match samples.and_then(|mut store| store.extract_scenes(&selected).ok()) {
+    report(1, 1, 0, 90);
+    let timeline = match samples.and_then(|mut store| {
+        store
+            .extract_scenes(&selected, |processed| {
+                report(processed as u64, selected.len() as u64, 90, 9);
+            })
+            .ok()
+    }) {
         Some(timeline) => timeline,
         // A full or unwritable temporary filesystem must not prevent analysis.
         None => with_frames(ffmpeg, file, stream_index, |frames| {
-            extract_scenes(frames, &selected)
+            extract_scenes(frames, &selected, |processed| {
+                report(processed as u64, scores.len() as u64, 90, 9);
+            })
         })?,
     };
     serde_json::to_writer(io::stdout().lock(), &timeline)?;
@@ -98,7 +140,10 @@ fn with_frames<T>(
     Ok(result)
 }
 
-fn score_frames(frames: impl BufRead) -> Result<(Vec<f32>, Option<SampleStore>)> {
+fn score_frames(
+    frames: impl BufRead,
+    mut progress: impl FnMut(usize),
+) -> Result<(Vec<f32>, Option<SampleStore>)> {
     let mut detector = scene::SceneDetector::default();
     let mut scores = Vec::new();
     let mut store = Some(SampleStore::new());
@@ -115,6 +160,7 @@ fn score_frames(frames: impl BufRead) -> Result<(Vec<f32>, Option<SampleStore>)>
                 store = None;
             }
         }
+        progress(scores.len());
         Ok(())
     })?;
     Ok((scores, store))
@@ -148,16 +194,23 @@ impl SampleStore {
         Ok(())
     }
 
-    fn extract_scenes(&mut self, selected: &[usize]) -> Result<Vec<Scene>> {
+    fn extract_scenes(
+        &mut self,
+        selected: &[usize],
+        mut progress: impl FnMut(usize),
+    ) -> Result<Vec<Scene>> {
         let mut bytes = Vec::new();
         selected
             .iter()
-            .map(|&frame| {
+            .enumerate()
+            .map(|(index, &frame)| {
                 let start = self.offsets[frame];
                 bytes.resize((self.offsets[frame + 1] - start) as usize, 0);
                 self.file.seek(SeekFrom::Start(start))?;
                 self.file.read_exact(&mut bytes)?;
-                scene_from_samples(frame, cast::from_component_slice(&bytes))
+                let scene = scene_from_samples(frame, cast::from_component_slice(&bytes))?;
+                progress(index + 1);
+                Ok(scene)
             })
             .collect()
     }
@@ -189,7 +242,11 @@ fn select_scenes(scores: &[f32]) -> Vec<usize> {
     selected
 }
 
-fn extract_scenes(frames: impl BufRead, selected: &[usize]) -> Result<Vec<Scene>> {
+fn extract_scenes(
+    frames: impl BufRead,
+    selected: &[usize],
+    mut progress: impl FnMut(usize),
+) -> Result<Vec<Scene>> {
     let mut timeline = Vec::with_capacity(selected.len());
     let mut samples = Vec::new();
     read_frames(frames, |frame, pixels, width, height| {
@@ -197,6 +254,7 @@ fn extract_scenes(frames: impl BufRead, selected: &[usize]) -> Result<Vec<Scene>
             palette::sample_frame(pixels, width, height, &mut samples);
             timeline.push(scene_from_samples(frame, &samples)?);
         }
+        progress(frame + 1);
         Ok(())
     })?;
     ensure!(
@@ -280,12 +338,12 @@ mod tests {
             frames.extend(rgb.repeat(2));
         }
 
-        let (scores, samples) = score_frames(frames.as_slice()).unwrap();
+        let (scores, samples) = score_frames(frames.as_slice(), |_| {}).unwrap();
         let selected = select_scenes(&scores);
         assert_eq!(selected, [0, 32, 60]);
-        let timeline = extract_scenes(frames.as_slice(), &selected).unwrap();
+        let timeline = extract_scenes(frames.as_slice(), &selected, |_| {}).unwrap();
         assert_eq!(
-            samples.unwrap().extract_scenes(&selected).unwrap(),
+            samples.unwrap().extract_scenes(&selected, |_| {}).unwrap(),
             timeline
         );
         assert_eq!(timeline.len(), 3);

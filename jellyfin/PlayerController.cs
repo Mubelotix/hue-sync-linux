@@ -102,7 +102,9 @@ public sealed record PlaybackLights(
     [property: JsonPropertyName("playbackId")] Guid PlaybackId,
     [property: JsonPropertyName("enabled")] bool Enabled,
     [property: JsonPropertyName("availableBulbs")] string[] AvailableBulbs,
-    [property: JsonPropertyName("selectedBulbs")] string[] SelectedBulbs);
+    [property: JsonPropertyName("selectedBulbs")] string[] SelectedBulbs,
+    [property: JsonPropertyName("analyzing")] bool Analyzing,
+    [property: JsonPropertyName("analysisPercent")] int? AnalysisPercent);
 public sealed record PlaybackLightSelection(Guid PlaybackId, bool Enabled, string[] SelectedBulbs);
 public sealed record LightingSettings(bool Enabled, string HomeAssistantUrl, string LightEntities, string DeviceId,
     string? HomeAssistantToken, bool ClearHomeAssistantToken);

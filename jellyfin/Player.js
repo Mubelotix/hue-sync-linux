@@ -6,6 +6,7 @@
     const scriptUrl = document.currentScript.src;
     let activeDialog;
     let activeMenu;
+    let analysisIndicator;
 
     const styles = document.createElement('style');
     styles.textContent = `
@@ -33,6 +34,20 @@
         .hueSyncMenu [aria-pressed="false"] .check { visibility: hidden; }
         .hueSyncMenu [role="status"]:empty { display: none; }
         .videoOsdBottom.hueSyncMenuOpen { display: flex !important; opacity: 1; }
+        .hueSyncPlayerButton { position: relative; overflow: visible; }
+        .hueSyncProgress {
+            position: absolute;
+            top: calc(100% - .15em);
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 0 .25em;
+            border-radius: .25em;
+            background: #101010;
+            color: #fff;
+            font-size: .75rem;
+            white-space: nowrap;
+            pointer-events: none;
+        }
     `;
     document.head.append(styles);
 
@@ -48,6 +63,60 @@
 
     function playerVideo() {
         return document.querySelector('.htmlvideoplayer video, video.htmlvideoplayer, .videoPlayerContainer video');
+    }
+
+    function watchAnalysis(button, movie) {
+        const badge = button.querySelector('.hueSyncProgress');
+        const listeners = new AbortController();
+        let timer;
+        let generation = 0;
+
+        function show(state) {
+            const analyzing = state?.analyzing && state.enabled && state.selectedBulbs.length > 0;
+            const percent = analyzing && Number.isInteger(state.analysisPercent) ? state.analysisPercent + '%' : null;
+            badge.hidden = !analyzing;
+            badge.textContent = analyzing ? percent ?? '…' : '';
+            button.setAttribute('aria-label', analyzing ? pluginName + ', analyzing ' + (percent ?? 'video') : pluginName);
+            return analyzing;
+        }
+
+        function stop() {
+            generation++;
+            clearTimeout(timer);
+            show(null);
+        }
+
+        function refresh(state) {
+            const run = ++generation;
+            clearTimeout(timer);
+            let retries = 4;
+            async function poll() {
+                try {
+                    const response = await api('PlaybackLights');
+                    if (!response.ok) throw new Error('Playback not available');
+                    const current = await response.json();
+                    if (run !== generation) return;
+                    retries = 4;
+                    if (show(current)) timer = setTimeout(poll, 1500);
+                } catch {
+                    if (run !== generation) return;
+                    // The Web player can start before Jellyfin delivers the playback event.
+                    if (retries-- > 0) timer = setTimeout(poll, 1500);
+                    else show(null);
+                }
+            }
+
+            if (!state) void poll();
+            else if (show(state)) timer = setTimeout(poll, 1500);
+        }
+
+        const options = { signal: listeners.signal };
+        movie.addEventListener('playing', () => refresh(), options);
+        movie.addEventListener('loadedmetadata', () => refresh(), options);
+        movie.addEventListener('emptied', stop, options);
+        movie.addEventListener('ended', stop, options);
+        refresh();
+        return { button, movie, refresh, dispose() { stop(); listeners.abort(); } };
     }
 
     function openDialog(content) {
@@ -145,6 +214,7 @@
             const selected = new Set(state.selectedBulbs);
             for (const [entity, row] of bulbRows) row.setAttribute('aria-pressed', String(selected.has(entity)));
             calibration.disabled = !state.enabled || selected.size === 0;
+            if (analysisIndicator?.button === button && analysisIndicator.movie === movie) analysisIndicator.refresh(state);
         }
 
         async function update(row, syncEnabled, selection) {
@@ -405,9 +475,16 @@
             button.setAttribute('aria-label', button.title);
             button.setAttribute('aria-haspopup', 'dialog');
             button.setAttribute('aria-expanded', 'false');
-            button.innerHTML = '<span class="xlargePaperIconButton material-icons lightbulb" aria-hidden="true"></span>';
+            button.innerHTML = '<span class="xlargePaperIconButton material-icons lightbulb" aria-hidden="true"></span>'
+                + '<span class="hueSyncProgress" aria-hidden="true" hidden></span>';
             button.onclick = () => { void openMenu(button); };
             audio.after(button);
+        }
+        const movie = playerVideo();
+        const button = document.querySelector('.hueSyncPlayerButton');
+        if (analysisIndicator?.movie !== movie || analysisIndicator?.button !== button) {
+            analysisIndicator?.dispose();
+            analysisIndicator = movie && button ? watchAnalysis(button, movie) : undefined;
         }
     }
 

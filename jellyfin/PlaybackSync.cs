@@ -31,7 +31,8 @@ internal sealed class PlaybackSync(
     private static readonly TimeSpan ProgressTimeout = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(1);
     private readonly Lock _gate = new();
-    private readonly Channel<Playback> _analysis = Channel.CreateUnbounded<Playback>(new() { SingleReader = true });
+    private readonly Channel<VideoAnalysis> _analysis = Channel.CreateUnbounded<VideoAnalysis>(new() { SingleReader = true });
+    private readonly Dictionary<(Guid Video, string Source), VideoAnalysis> _pendingAnalysis = new();
     private readonly SemaphoreSlim _scheduleChanged = new(0, 1);
     private Playback? _active;
     private readonly Dictionary<string, LightUpdate> _lightUpdates = new(StringComparer.Ordinal);
@@ -55,10 +56,18 @@ internal sealed class PlaybackSync(
 
             try
             {
-                var playback = new Playback(video, args, LightSettings.Read(config));
+                var settings = LightSettings.Read(config);
+                var sourceId = string.IsNullOrEmpty(args.MediaSourceId) ? video.Id.ToString("N") : args.MediaSourceId;
+                var key = (video.Id, sourceId.ToUpperInvariant());
+                if (!_pendingAnalysis.TryGetValue(key, out var analysis))
+                {
+                    analysis = new VideoAnalysis(video, sourceId, key);
+                    _pendingAnalysis.Add(key, analysis);
+                    _analysis.Writer.TryWrite(analysis);
+                }
+
                 CancelLightUpdates();
-                _active = playback;
-                _analysis.Writer.TryWrite(playback);
+                _active = new Playback(analysis, args, settings);
                 WakeScheduler();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -295,47 +304,56 @@ internal sealed class PlaybackSync(
 
     private async Task AnalyzeAsync(CancellationToken stoppingToken)
     {
-        await foreach (var playback in _analysis.Reader.ReadAllAsync(stoppingToken))
+        await foreach (var analysis in _analysis.Reader.ReadAllAsync(stoppingToken))
         {
             try
             {
-                var source = sources.GetStaticMediaSources(playback.Video, enablePathSubstitution: false)
-                    .FirstOrDefault(source => string.Equals(source.Id, playback.MediaSourceId, StringComparison.OrdinalIgnoreCase));
+                var source = sources.GetStaticMediaSources(analysis.Video, enablePathSubstitution: false)
+                    .FirstOrDefault(source => string.Equals(source.Id, analysis.MediaSourceId, StringComparison.OrdinalIgnoreCase));
                 if (source is not { Protocol: MediaProtocol.File, IsRemote: false, VideoType: VideoType.VideoFile, VideoStream.Index: >= 0 }
                     || !Path.IsPathFullyQualified(source.Path) || !File.Exists(source.Path))
                 {
                     logger.LogDebug("HomeAssistant Lights skipped a source that is not a local video file");
-                    RemoveFailedPlayback(playback);
+                    CompleteAnalysis(analysis, null, null);
                     continue;
                 }
 
                 // Finish and cache the entire file even if the viewer stopped watching while it was decoding.
-                var timeline = await timelines.LoadOrAnalyzeAsync(source.Path, source.VideoStream.Index, stoppingToken);
-                lock (_gate)
-                {
-                    playback.Clock.Duration = source.RunTimeTicks;
-                    playback.Clock.Timeline = timeline;
-                    if (ReferenceEquals(_active, playback))
+                var timeline = await timelines.LoadOrAnalyzeAsync(source.Path, source.VideoStream.Index, source.RunTimeTicks,
+                    percent =>
                     {
-                        WakeScheduler();
-                    }
-                }
+                        lock (_gate)
+                        {
+                            analysis.Percent = percent;
+                        }
+                    }, stoppingToken);
+                CompleteAnalysis(analysis, timeline, source.RunTimeTicks);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "HomeAssistant Lights could not analyze {Item}", playback.Video.Name);
-                RemoveFailedPlayback(playback);
+                logger.LogWarning(ex, "HomeAssistant Lights could not analyze {Item}", analysis.Video.Name);
+                CompleteAnalysis(analysis, null, null);
             }
         }
     }
 
-    private void RemoveFailedPlayback(Playback playback)
+    private void CompleteAnalysis(VideoAnalysis analysis, Scene[]? timeline, long? duration)
     {
         lock (_gate)
         {
-            if (ReferenceEquals(_active, playback))
+            _pendingAnalysis.Remove(analysis.Key);
+            if (_active is { } playback && ReferenceEquals(playback.Analysis, analysis))
             {
-                ClearPlayback();
+                if (timeline is null)
+                {
+                    ClearPlayback();
+                }
+                else
+                {
+                    playback.Clock.Duration = duration;
+                    playback.Clock.Timeline = timeline;
+                    WakeScheduler();
+                }
             }
         }
     }
@@ -524,12 +542,16 @@ internal sealed class PlaybackSync(
         return first;
     }
 
-    private sealed class Playback(Video video, PlaybackStartEventArgs args, LightSettings settings)
+    private sealed record VideoAnalysis(Video Video, string MediaSourceId, (Guid Video, string Source) Key)
     {
-        public Video Video { get; } = video;
+        public int? Percent { get; set; }
+    }
+
+    private sealed class Playback(VideoAnalysis analysis, PlaybackStartEventArgs args, LightSettings settings)
+    {
+        public VideoAnalysis Analysis { get; } = analysis;
         public string SessionId { get; } = args.Session.Id;
         public string? PlaySessionId { get; } = args.PlaySessionId;
-        public string MediaSourceId { get; } = string.IsNullOrEmpty(args.MediaSourceId) ? video.Id.ToString("N") : args.MediaSourceId;
         public LightSettings Settings { get; } = settings;
         public Guid ControlsId { get; } = Guid.NewGuid();
         public bool SyncEnabled { get; set; } = true;
@@ -545,14 +567,14 @@ internal sealed class PlaybackSync(
         private readonly string _deviceId = args.Session.DeviceId;
 
         public PlaybackLights GetLights() => new(ControlsId, SyncEnabled, Settings.Entities,
-            Settings.Entities.Where(SelectedBulbs.Contains).ToArray());
+            Settings.Entities.Where(SelectedBulbs.Contains).ToArray(), Clock.Timeline is null, Analysis.Percent);
 
         public bool IsOwnedBy(Guid userId, string? deviceId) => userId == _userId && !string.IsNullOrEmpty(deviceId)
             && string.Equals(deviceId, _deviceId, StringComparison.Ordinal);
 
         public bool Matches(PlaybackProgressEventArgs args) => SessionId == args.Session?.Id
-            && (args.Item is null || Video.Id == args.Item.Id)
-            && (string.IsNullOrEmpty(args.MediaSourceId) || string.Equals(MediaSourceId, args.MediaSourceId, StringComparison.OrdinalIgnoreCase))
+            && (args.Item is null || Analysis.Video.Id == args.Item.Id)
+            && (string.IsNullOrEmpty(args.MediaSourceId) || string.Equals(Analysis.MediaSourceId, args.MediaSourceId, StringComparison.OrdinalIgnoreCase))
             && (string.IsNullOrEmpty(PlaySessionId) || string.IsNullOrEmpty(args.PlaySessionId) || PlaySessionId == args.PlaySessionId);
     }
 
