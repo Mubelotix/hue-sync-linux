@@ -245,7 +245,7 @@
             controls.hidden = false;
             status.textContent = '';
         } catch {
-            status.textContent = pluginName + ' is unavailable for this playback. Check the device and bulb settings.';
+            status.textContent = pluginName + ' is unavailable for this playback. Check that lighting sync is enabled and Light entities contains at least one ID, such as light.living_room. Jellyfin device ID is optional.';
         }
     }
 
