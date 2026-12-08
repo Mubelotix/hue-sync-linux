@@ -22,7 +22,7 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
     private string CachePath(FileInfo source, int streamIndex)
     {
         // Change the cache version when the analysis or timeline format changes.
-        var key = JsonSerializer.SerializeToUtf8Bytes(new { Version = 2, source.FullName, source.Length, source.LastWriteTimeUtc, streamIndex });
+        var key = JsonSerializer.SerializeToUtf8Bytes(new { Version = 3, source.FullName, source.Length, source.LastWriteTimeUtc, streamIndex });
         return Path.Combine(paths.CachePath, "hue-sync", Convert.ToHexString(SHA256.HashData(key)) + ".json");
     }
 
