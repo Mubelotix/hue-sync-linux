@@ -62,30 +62,43 @@
     }
 
     function playerVideo() {
-        return document.querySelector('.htmlvideoplayer video, video.htmlvideoplayer, .videoPlayerContainer video');
+        return document.querySelector('.videoPlayerContainer-onTop video.htmlvideoplayer')
+            ?? document.querySelector('.htmlvideoplayer video, video.htmlvideoplayer, .videoPlayerContainer video');
     }
 
-    function watchAnalysis(button, movie) {
+    function isAnalyzing(state) {
+        return state?.analyzing && state.enabled && state.selectedBulbs.length > 0;
+    }
+
+    function paintAnalysis(button, state) {
         const badge = button.querySelector('.hueSyncProgress');
+        const analyzing = isAnalyzing(state);
+        const queued = analyzing && Number.isInteger(state.analysisQueuePosition);
+        const percent = analyzing && Number.isInteger(state.analysisPercent) ? state.analysisPercent + '%' : null;
+        badge.hidden = !analyzing;
+        const text = analyzing ? (queued ? 'Queued' : percent ?? '…') : '';
+        if (badge.textContent !== text) badge.textContent = text;
+        const description = queued ? ', video analysis queued' : analyzing ? ', analyzing ' + (percent ?? 'video') : '';
+        button.setAttribute('aria-label', pluginName + description);
+    }
+
+    function watchAnalysis(movie) {
         const listeners = new AbortController();
         let timer;
         let generation = 0;
+        let currentState;
+        let startupChecks = 0;
 
         function show(state) {
-            const analyzing = state?.analyzing && state.enabled && state.selectedBulbs.length > 0;
-            const queued = analyzing && Number.isInteger(state.analysisQueuePosition);
-            const percent = analyzing && Number.isInteger(state.analysisPercent) ? state.analysisPercent + '%' : null;
-            badge.hidden = !analyzing;
-            badge.textContent = analyzing ? (queued ? 'Queued' : percent ?? '…') : '';
-            const description = queued ? ', video analysis queued' : analyzing ? ', analyzing ' + (percent ?? 'video') : '';
-            button.setAttribute('aria-label', pluginName + description);
-            if (activeMenu?.button === button) activeMenu.showAnalysis(state);
-            return analyzing;
+            currentState = state;
+            for (const button of document.querySelectorAll('.hueSyncPlayerButton')) paintAnalysis(button, state);
+            if (activeMenu?.movie === movie) activeMenu.showAnalysis(state);
         }
 
         function stop() {
             generation++;
             clearTimeout(timer);
+            startupChecks = 0;
             show(null);
         }
 
@@ -93,14 +106,22 @@
             const run = ++generation;
             clearTimeout(timer);
             let retries = 4;
+            // A successful initial response can still describe the previous video until Jellyfin reports the new playback.
+            if (!state) startupChecks = 4;
             async function poll() {
                 try {
-                    const response = await api('PlaybackLights');
+                    const response = await api('PlaybackLights', { cache: 'no-store' });
                     if (!response.ok) throw new Error('Playback not available');
                     const current = await response.json();
                     if (run !== generation) return;
                     retries = 4;
-                    if (show(current)) timer = setTimeout(poll, 1500);
+                    show(current);
+                    if (isAnalyzing(current)) {
+                        startupChecks = 0;
+                        timer = setTimeout(poll, 1500);
+                    } else if (startupChecks-- > 0) {
+                        timer = setTimeout(poll, 1500);
+                    }
                 } catch {
                     if (run !== generation) return;
                     // The Web player can start before Jellyfin delivers the playback event.
@@ -110,22 +131,25 @@
             }
 
             if (!state) void poll();
-            else if (show(state)) timer = setTimeout(poll, 1500);
+            else {
+                show(state);
+                if (isAnalyzing(state) || startupChecks > 0) timer = setTimeout(poll, 1500);
+            }
         }
 
         const options = { signal: listeners.signal };
         movie.addEventListener('playing', () => refresh(), options);
         movie.addEventListener('loadedmetadata', () => refresh(), options);
-        movie.addEventListener('emptied', stop, options);
+        movie.addEventListener('emptied', () => { stop(); refresh(); }, options);
         movie.addEventListener('ended', stop, options);
         refresh();
-        return { button, movie, refresh, dispose() { stop(); listeners.abort(); } };
+        return { movie, refresh, paint(button) { paintAnalysis(button, currentState); }, dispose() { stop(); listeners.abort(); } };
     }
 
-    function trackAnalysis(button, movie) {
-        if (analysisIndicator && analysisIndicator.button === button && analysisIndicator.movie === movie) return;
+    function trackAnalysis(movie) {
+        if (analysisIndicator?.movie === movie) return;
         analysisIndicator?.dispose();
-        analysisIndicator = button && movie ? watchAnalysis(button, movie) : undefined;
+        analysisIndicator = movie ? watchAnalysis(movie) : undefined;
     }
 
     function openDialog(content) {
@@ -166,7 +190,7 @@
         }
         const movie = playerVideo();
         if (!movie) return;
-        trackAnalysis(button, movie);
+        trackAnalysis(movie);
 
         const menu = document.createElement('div');
         menu.className = 'dialog actionSheet actionsheet-not-fullscreen hueSyncMenu';
@@ -227,12 +251,12 @@
             for (const [entity, row] of bulbRows) row.setAttribute('aria-pressed', String(selected.has(entity)));
             calibration.disabled = !state.enabled || selected.size === 0;
             showAnalysis(state);
-            if (analysisIndicator?.button === button && analysisIndicator.movie === movie) analysisIndicator.refresh(state);
+            if (analysisIndicator?.movie === movie) analysisIndicator.refresh(state);
         }
 
         function showAnalysis(current) {
             let message = '';
-            if (current?.analyzing && current.enabled && current.selectedBulbs.length > 0) {
+            if (isAnalyzing(current)) {
                 if (Number.isInteger(current.analysisQueuePosition)) {
                     message = 'Video analysis queued (position ' + current.analysisQueuePosition + ')';
                 } else if (Number.isInteger(current.analysisPercent)) {
@@ -241,7 +265,7 @@
                     message = 'Waiting for video analysis…';
                 }
             }
-            analysisStatus.textContent = message;
+            if (analysisStatus.textContent !== message) analysisStatus.textContent = message;
         }
 
         async function update(row, syncEnabled, selection) {
@@ -325,7 +349,7 @@
             void window.ApiClient.getCurrentUser().then(user => {
                 calibration.hidden = !user.Policy?.IsAdministrator;
             }).catch(() => {});
-            const response = await api('PlaybackLights');
+            const response = await api('PlaybackLights', { cache: 'no-store' });
             if (!response.ok) throw new Error('Playback lights unavailable');
             state = await response.json();
             for (const entity of state.availableBulbs) {
@@ -506,13 +530,9 @@
                 + '<span class="hueSyncProgress" aria-hidden="true" hidden></span>';
             button.onclick = () => { void openMenu(button); };
             audio.after(button);
+            analysisIndicator?.paint(button);
         }
-        const movie = playerVideo();
-        if (analysisIndicator?.movie !== movie || !analysisIndicator?.button.isConnected) {
-            const buttons = movie ? [...document.querySelectorAll('.hueSyncPlayerButton')] : [];
-            const visible = buttons.find(button => button.getClientRects().length > 0);
-            trackAnalysis(visible ?? buttons[0], movie);
-        }
+        trackAnalysis(playerVideo());
     }
 
     new MutationObserver(addPlayerButton).observe(document.body, { childList: true, subtree: true });

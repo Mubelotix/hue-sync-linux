@@ -28,6 +28,7 @@ public sealed class PlayerController(IAuthorizationContext authorization) : Cont
     }
 
     [Authorize]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [HttpGet("PlaybackLights")]
     public async Task<ActionResult<PlaybackLights>> GetPlaybackLights()
     {
