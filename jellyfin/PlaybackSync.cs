@@ -31,8 +31,10 @@ internal sealed class PlaybackSync(
     private static readonly TimeSpan ProgressTimeout = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(1);
     private readonly Lock _gate = new();
-    private readonly Channel<VideoAnalysis> _analysis = Channel.CreateUnbounded<VideoAnalysis>(new() { SingleReader = true });
+    private readonly Channel<VideoAnalysis> _lookups = Channel.CreateUnbounded<VideoAnalysis>(new() { SingleReader = true });
+    private readonly Channel<AnalysisJob> _analysis = Channel.CreateUnbounded<AnalysisJob>(new() { SingleReader = true });
     private readonly Dictionary<(Guid Video, string Source), VideoAnalysis> _pendingAnalysis = new();
+    private long _nextQueueOrder;
     private readonly SemaphoreSlim _scheduleChanged = new(0, 1);
     private Playback? _active;
     private readonly Dictionary<string, LightUpdate> _lightUpdates = new(StringComparer.Ordinal);
@@ -63,7 +65,7 @@ internal sealed class PlaybackSync(
                 {
                     analysis = new VideoAnalysis(video, sourceId, key);
                     _pendingAnalysis.Add(key, analysis);
-                    _analysis.Writer.TryWrite(analysis);
+                    _lookups.Writer.TryWrite(analysis);
                 }
 
                 CancelLightUpdates();
@@ -112,7 +114,7 @@ internal sealed class PlaybackSync(
     {
         lock (_gate)
         {
-            return _active is { } playback && playback.IsOwnedBy(userId, deviceId) ? playback.GetLights() : null;
+            return _active is { } playback && playback.IsOwnedBy(userId, deviceId) ? GetLights(playback) : null;
         }
     }
 
@@ -147,8 +149,17 @@ internal sealed class PlaybackSync(
                 WakeScheduler();
             }
 
-            return playback.GetLights();
+            return GetLights(playback);
         }
+    }
+
+    private PlaybackLights GetLights(Playback playback)
+    {
+        // The current decode is not waiting in the queue.
+        var queuePosition = playback.Analysis.QueueOrder is { } order
+            ? 1 + _pendingAnalysis.Values.Count(analysis => analysis.QueueOrder is { } queued && queued < order)
+            : (int?)null;
+        return playback.GetLights(queuePosition);
     }
 
     internal bool ReportCalibration(Guid userId, string? deviceId, Guid calibrationId, CalibrationProgress progress)
@@ -279,7 +290,7 @@ internal sealed class PlaybackSync(
         plugin.ConfigurationChanged += OnConfigurationChanged;
         try
         {
-            await Task.WhenAll(AnalyzeAsync(stoppingToken), UpdateLightsAsync(stoppingToken));
+            await Task.WhenAll(LookUpTimelinesAsync(stoppingToken), AnalyzeAsync(stoppingToken), UpdateLightsAsync(stoppingToken));
         }
         finally
         {
@@ -302,9 +313,9 @@ internal sealed class PlaybackSync(
         }
     }
 
-    private async Task AnalyzeAsync(CancellationToken stoppingToken)
+    private async Task LookUpTimelinesAsync(CancellationToken stoppingToken)
     {
-        await foreach (var analysis in _analysis.Reader.ReadAllAsync(stoppingToken))
+        await foreach (var analysis in _lookups.Reader.ReadAllAsync(stoppingToken))
         {
             try
             {
@@ -318,8 +329,41 @@ internal sealed class PlaybackSync(
                     continue;
                 }
 
+                // Cached videos must not wait behind a decode already running for another video.
+                if (await timelines.TryLoadAsync(source.Path, source.VideoStream.Index, stoppingToken) is { } timeline)
+                {
+                    CompleteAnalysis(analysis, timeline, source.RunTimeTicks);
+                }
+                else
+                {
+                    lock (_gate)
+                    {
+                        analysis.QueueOrder = _nextQueueOrder++;
+                    }
+                    _analysis.Writer.TryWrite(new AnalysisJob(analysis, source.Path, source.VideoStream.Index, source.RunTimeTicks));
+                }
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "HomeAssistant Lights could not load a timeline for {Item}", analysis.Video.Name);
+                CompleteAnalysis(analysis, null, null);
+            }
+        }
+    }
+
+    private async Task AnalyzeAsync(CancellationToken stoppingToken)
+    {
+        await foreach (var job in _analysis.Reader.ReadAllAsync(stoppingToken))
+        {
+            var analysis = job.Analysis;
+            lock (_gate)
+            {
+                analysis.QueueOrder = null;
+            }
+            try
+            {
                 // Finish and cache the entire file even if the viewer stopped watching while it was decoding.
-                var timeline = await timelines.LoadOrAnalyzeAsync(source.Path, source.VideoStream.Index, source.RunTimeTicks,
+                var timeline = await timelines.LoadOrAnalyzeAsync(job.Path, job.StreamIndex, job.Duration,
                     percent =>
                     {
                         lock (_gate)
@@ -327,7 +371,7 @@ internal sealed class PlaybackSync(
                             analysis.Percent = percent;
                         }
                     }, stoppingToken);
-                CompleteAnalysis(analysis, timeline, source.RunTimeTicks);
+                CompleteAnalysis(analysis, timeline, job.Duration);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
@@ -542,8 +586,11 @@ internal sealed class PlaybackSync(
         return first;
     }
 
+    private sealed record AnalysisJob(VideoAnalysis Analysis, string Path, int StreamIndex, long? Duration);
+
     private sealed record VideoAnalysis(Video Video, string MediaSourceId, (Guid Video, string Source) Key)
     {
+        public long? QueueOrder { get; set; }
         public int? Percent { get; set; }
     }
 
@@ -566,8 +613,8 @@ internal sealed class PlaybackSync(
         private readonly Guid _userId = args.Session.UserId;
         private readonly string _deviceId = args.Session.DeviceId;
 
-        public PlaybackLights GetLights() => new(ControlsId, SyncEnabled, Settings.Entities,
-            Settings.Entities.Where(SelectedBulbs.Contains).ToArray(), Clock.Timeline is null, Analysis.Percent);
+        public PlaybackLights GetLights(int? queuePosition) => new(ControlsId, SyncEnabled, Settings.Entities,
+            Settings.Entities.Where(SelectedBulbs.Contains).ToArray(), Clock.Timeline is null, queuePosition, Analysis.Percent);
 
         public bool IsOwnedBy(Guid userId, string? deviceId) => userId == _userId && !string.IsNullOrEmpty(deviceId)
             && string.Equals(deviceId, _deviceId, StringComparison.Ordinal);

@@ -9,6 +9,8 @@ namespace HueSync.Jellyfin;
 internal sealed class PlayerStartup : IStartupFilter
 {
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static readonly string PlayerScriptTag =
+        $"<script defer src=\"../HueSync/Player.js?v={typeof(Plugin).Assembly.GetName().Version}\"></script>";
 
     public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
     {
@@ -66,7 +68,7 @@ internal sealed class PlayerStartup : IStartupFilter
         {
             var html = Utf8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
             var head = html.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
-            return head < 0 ? null : Utf8.GetBytes(html.Insert(head, "<script defer src=\"../HueSync/Player.js\"></script>"));
+            return head < 0 ? null : Utf8.GetBytes(html.Insert(head, PlayerScriptTag));
         }
         catch (DecoderFallbackException)
         {

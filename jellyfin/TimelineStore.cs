@@ -16,14 +16,18 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    public async Task<Scene[]> LoadOrAnalyzeAsync(string path, int streamIndex, long? duration, Action<int> progress,
-        CancellationToken cancellationToken)
+    public Task<Scene[]?> TryLoadAsync(string path, int streamIndex, CancellationToken cancellationToken) =>
+        TryReadCacheAsync(CachePath(new FileInfo(path), streamIndex), cancellationToken);
+
+    private string CachePath(FileInfo source, int streamIndex)
     {
-        var source = new FileInfo(path);
         // Change the cache version when the analysis or timeline format changes.
         var key = JsonSerializer.SerializeToUtf8Bytes(new { Version = 2, source.FullName, source.Length, source.LastWriteTimeUtc, streamIndex });
-        var directory = Path.Combine(paths.CachePath, "hue-sync");
-        var cachePath = Path.Combine(directory, Convert.ToHexString(SHA256.HashData(key)) + ".json");
+        return Path.Combine(paths.CachePath, "hue-sync", Convert.ToHexString(SHA256.HashData(key)) + ".json");
+    }
+
+    private async Task<Scene[]?> TryReadCacheAsync(string cachePath, CancellationToken cancellationToken)
+    {
         if (File.Exists(cachePath))
         {
             try
@@ -36,7 +40,19 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
                 logger.LogWarning(ex, "Could not read the cached HomeAssistant Lights timeline; reanalyzing");
             }
         }
+        return null;
+    }
 
+    public async Task<Scene[]> LoadOrAnalyzeAsync(string path, int streamIndex, long? duration, Action<int> progress,
+        CancellationToken cancellationToken)
+    {
+        var source = new FileInfo(path);
+        var cachePath = CachePath(source, streamIndex);
+        // A different library item can refer to the same file and fill the cache while this job waits.
+        if (await TryReadCacheAsync(cachePath, cancellationToken) is { } cached)
+        {
+            return cached;
+        }
         logger.LogInformation("Analyzing HomeAssistant Lights scenes in {File}", source.Name);
         var timeline = await AnalyzeAsync(source.FullName, streamIndex, duration, progress, cancellationToken);
         var current = new FileInfo(path);
@@ -48,7 +64,7 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
         var temporary = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            Directory.CreateDirectory(directory);
+            Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
             await using (var output = File.Create(temporary))
             {
                 await JsonSerializer.SerializeAsync(output, timeline, JsonOptions, cancellationToken);
