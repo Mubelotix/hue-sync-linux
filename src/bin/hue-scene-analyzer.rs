@@ -71,7 +71,18 @@ fn with_frames<T>(
         ])
         .arg(file)
         .args(["-map", &format!("0:{stream_index}"), "-vf", &filter])
-        .args(["-threads", "1", "-c:v", "ppm", "-f", "image2pipe", "pipe:1"])
+        // Without an explicit format, the PPM encoder can emit 16-bit RGB for 10-bit sources.
+        .args([
+            "-threads",
+            "1",
+            "-c:v",
+            "ppm",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .context("Could not start FFmpeg")?;
