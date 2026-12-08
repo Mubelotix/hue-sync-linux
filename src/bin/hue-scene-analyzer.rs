@@ -59,16 +59,30 @@ fn main() -> Result<()> {
             }
         }
     };
-    let (scores, samples) = with_frames(ffmpeg, file, stream_index, |frames| {
-        score_frames(frames, |processed| {
-            report(
-                processed as u64 * SAMPLE_TICKS,
-                duration.unwrap_or(0),
-                0,
-                90,
-            );
+    let mut stream_map = format!("0:{stream_index}");
+    let mut received_video = false;
+    let mut score = |stream_map: &str, received_video: &mut bool| {
+        with_frames(ffmpeg, file, stream_map, |frames| {
+            score_frames(frames, |processed| {
+                *received_video = true;
+                report(
+                    processed as u64 * SAMPLE_TICKS,
+                    duration.unwrap_or(0),
+                    0,
+                    90,
+                );
+            })
         })
-    })?;
+    };
+    let result = score(&stream_map, &mut received_video);
+    let (scores, samples) = if received_video {
+        result?
+    } else {
+        // Jellyfin's saved index can refer to a different stream in the file on disk.
+        // Uppercase V excludes attached pictures and cover art.
+        stream_map = "0:V:0".into();
+        score(&stream_map, &mut received_video).context("Could not read the first video track")?
+    };
     ensure!(!scores.is_empty(), "FFmpeg produced no usable video frames");
     let selected = select_scenes(&scores);
     report(1, 1, 0, 90);
@@ -81,7 +95,7 @@ fn main() -> Result<()> {
     }) {
         Some(timeline) => timeline,
         // A full or unwritable temporary filesystem must not prevent analysis.
-        None => with_frames(ffmpeg, file, stream_index, |frames| {
+        None => with_frames(ffmpeg, file, &stream_map, |frames| {
             extract_scenes(frames, &selected, |processed| {
                 report(processed as u64, scores.len() as u64, 90, 9);
             })
@@ -94,7 +108,7 @@ fn main() -> Result<()> {
 fn with_frames<T>(
     ffmpeg: &OsStr,
     file: &OsStr,
-    stream_index: u32,
+    stream_map: &str,
     read: impl FnOnce(BufReader<ChildStdout>) -> Result<T>,
 ) -> Result<T> {
     let filter = format!(
@@ -112,7 +126,7 @@ fn with_frames<T>(
             "-i",
         ])
         .arg(file)
-        .args(["-map", &format!("0:{stream_index}"), "-vf", &filter])
+        .args(["-map", stream_map, "-an", "-sn", "-dn", "-vf", &filter])
         // Without an explicit format, the PPM encoder can emit 16-bit RGB for 10-bit sources.
         .args([
             "-threads",
