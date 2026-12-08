@@ -20,7 +20,7 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     args.output.mkdir(parents=True, exist_ok=True)
-    archive_path = args.output / f"hue-sync-jellyfin-{args.version}.zip"
+    archive_path = args.output / f"homeassistant-lights-jellyfin-{args.version}.zip"
     payload = {
         "HueSync.Jellyfin.dll": root / "jellyfin/bin/Release/net10.0/HueSync.Jellyfin.dll",
         "hue-scene-analyzer-linux-x64": root / "target/x86_64-unknown-linux-musl/release/hue-scene-analyzer",
@@ -40,7 +40,7 @@ def main():
 
     manifest = [{
         "guid": "40328a87-83cf-41e6-bb91-d06352734703",
-        "name": "Hue Sync",
+        "name": "HomeAssistant Lights",
         "description": "Analyze local Jellyfin videos and sync Home Assistant lights to scene colors.",
         "overview": "Scene-synced Home Assistant lighting",
         "owner": args.repository.split("/", 1)[0],
@@ -53,7 +53,7 @@ def main():
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }],
     }]
-    (args.output / "hue-sync-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (args.output / "homeassistant-lights-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

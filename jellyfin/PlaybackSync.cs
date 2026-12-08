@@ -63,7 +63,7 @@ internal sealed class PlaybackSync(
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
             {
-                logger.LogWarning(ex, "Hue Sync configuration is incomplete");
+                logger.LogWarning(ex, "HomeAssistant Lights configuration is incomplete");
             }
         }
 
@@ -304,7 +304,7 @@ internal sealed class PlaybackSync(
                 if (source is not { Protocol: MediaProtocol.File, IsRemote: false, VideoType: VideoType.VideoFile, VideoStream.Index: >= 0 }
                     || !Path.IsPathFullyQualified(source.Path) || !File.Exists(source.Path))
                 {
-                    logger.LogDebug("Hue Sync skipped a source that is not a local video file");
+                    logger.LogDebug("HomeAssistant Lights skipped a source that is not a local video file");
                     RemoveFailedPlayback(playback);
                     continue;
                 }
@@ -323,7 +323,7 @@ internal sealed class PlaybackSync(
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "Hue Sync could not analyze {Item}", playback.Video.Name);
+                logger.LogWarning(ex, "HomeAssistant Lights could not analyze {Item}", playback.Video.Name);
                 RemoveFailedPlayback(playback);
             }
         }
@@ -483,7 +483,7 @@ internal sealed class PlaybackSync(
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
-            logger.LogWarning(ex, "Hue Sync could not update {Entity}", update.Entity);
+            logger.LogWarning(ex, "HomeAssistant Lights could not update {Entity}", update.Entity);
         }
         finally
         {

@@ -1,11 +1,11 @@
 <!DOCTYPE html>
 <html>
-<head><title>Hue Sync</title></head>
+<head><title>HomeAssistant Lights</title></head>
 <body>
     <div id="HueSyncPage" data-role="page" class="page type-interior pluginConfigurationPage">
         <div data-role="content">
             <div class="content-primary">
-                <h2>Hue Sync</h2>
+                <h2>HomeAssistant Lights</h2>
                 <form id="HueSyncForm">
                     <label class="checkboxContainer">
                         <input is="emby-checkbox" id="HueSyncEnabled" type="checkbox" />
@@ -52,7 +52,7 @@
                         field('Device').value = config.DeviceId;
                         field('Lead').value = config.LightLeadMilliseconds ?? 0;
                     } catch {
-                        Dashboard.alert('Could not load Hue Sync settings.');
+                        Dashboard.alert('Could not load HomeAssistant Lights settings.');
                     } finally {
                         Dashboard.hideLoadingMsg();
                     }
@@ -70,7 +70,7 @@
                         const result = await ApiClient.updatePluginConfiguration(pluginId, config);
                         Dashboard.processPluginConfigurationUpdateResult(result);
                     } catch {
-                        Dashboard.alert('Could not save Hue Sync settings.');
+                        Dashboard.alert('Could not save HomeAssistant Lights settings.');
                     } finally {
                         Dashboard.hideLoadingMsg();
                     }

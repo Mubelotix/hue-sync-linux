@@ -1,4 +1,4 @@
-name: Jellyfin plugin
+name: HomeAssistant Lights for Jellyfin
 
 on:
   pull_request:
@@ -41,7 +41,7 @@ jobs:
           python3 jellyfin/package.py "$GITHUB_REPOSITORY" "$VERSION" dist
       - uses: actions/upload-artifact@v6
         with:
-          name: hue-sync-jellyfin
+          name: homeassistant-lights-jellyfin
           path: dist/
           if-no-files-found: error
 
@@ -54,7 +54,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v7
         with:
-          name: hue-sync-jellyfin
+          name: homeassistant-lights-jellyfin
           path: dist
       - name: Publish plugin and catalog manifest
         env:

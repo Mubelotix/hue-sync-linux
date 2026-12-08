@@ -31,11 +31,11 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
             }
             catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException)
             {
-                logger.LogWarning(ex, "Could not read the cached Hue Sync timeline; reanalyzing");
+                logger.LogWarning(ex, "Could not read the cached HomeAssistant Lights timeline; reanalyzing");
             }
         }
 
-        logger.LogInformation("Analyzing Hue Sync scenes in {File}", source.Name);
+        logger.LogInformation("Analyzing HomeAssistant Lights scenes in {File}", source.Name);
         var timeline = await AnalyzeAsync(source.FullName, streamIndex, cancellationToken);
         var current = new FileInfo(path);
         if (current.Length != source.Length || current.LastWriteTimeUtc != source.LastWriteTimeUtc)
@@ -56,7 +56,7 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            logger.LogWarning(ex, "Could not cache the Hue Sync timeline");
+            logger.LogWarning(ex, "Could not cache the HomeAssistant Lights timeline");
         }
         finally
         {
@@ -68,12 +68,12 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    logger.LogWarning(ex, "Could not remove temporary Hue Sync cache file");
+                    logger.LogWarning(ex, "Could not remove temporary HomeAssistant Lights cache file");
                 }
             }
         }
 
-        logger.LogInformation("Hue Sync analysis completed for {File}: {Count} scenes", source.Name, timeline.Length);
+        logger.LogInformation("HomeAssistant Lights analysis completed for {File}: {Count} scenes", source.Name, timeline.Length);
         return timeline;
     }
 
@@ -84,11 +84,11 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
         {
             Architecture.X64 => "x64",
             Architecture.Arm64 => "arm64",
-            _ => throw new PlatformNotSupportedException("Hue Sync supports Linux x64 and arm64"),
+            _ => throw new PlatformNotSupportedException("HomeAssistant Lights supports Linux x64 and arm64"),
         };
         if (!OperatingSystem.IsLinux())
         {
-            throw new PlatformNotSupportedException("Hue Sync supports Linux x64 and arm64");
+            throw new PlatformNotSupportedException("HomeAssistant Lights supports Linux x64 and arm64");
         }
 
         var executable = Path.Combine(Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!, $"hue-scene-analyzer-linux-{architecture}");
@@ -148,7 +148,7 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
         var timeline = await JsonSerializer.DeserializeAsync<Scene[]>(stream, JsonOptions, cancellationToken);
         if (timeline is not { Length: > 0 } || timeline[0]?.PositionTicks != 0)
         {
-            throw new InvalidDataException("The Hue Sync timeline has no initial scene");
+            throw new InvalidDataException("The HomeAssistant Lights timeline has no initial scene");
         }
 
         long previous = -1;
@@ -157,7 +157,7 @@ internal sealed class TimelineStore(IApplicationPaths paths, IMediaEncoder encod
             if (scene is null || scene.PositionTicks <= previous || scene.Colors is not { Length: > 0 }
                 || scene.Colors.Any(color => color is not { Length: 3 } || color.Any(channel => channel is < 0 or > 255)))
             {
-                throw new InvalidDataException("The Hue Sync timeline contains an invalid scene");
+                throw new InvalidDataException("The HomeAssistant Lights timeline contains an invalid scene");
             }
 
             previous = scene.PositionTicks;

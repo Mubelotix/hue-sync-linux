@@ -1,6 +1,7 @@
 (() => {
     'use strict';
 
+    const pluginName = 'HomeAssistant Lights';
     const pluginId = '40328a87-83cf-41e6-bb91-d06352734703';
     const scriptUrl = document.currentScript.src;
     let activeDialog;
@@ -96,7 +97,7 @@
         menu.tabIndex = -1;
         menu.innerHTML = `
             <div class="actionSheetContent">
-                <h2 class="actionSheetTitle" id="hueSyncMenuTitle">Hue Sync</h2>
+                <h2 class="actionSheetTitle" id="hueSyncMenuTitle">${pluginName}</h2>
                 <p class="actionSheetText" role="status">Loading lights…</p>
                 <div class="actionSheetScroller" data-controls hidden>
                     <div data-bulbs role="group" aria-label="Bulbs for this playback">
@@ -205,7 +206,7 @@
             const title = menu.querySelector('.actionSheetTitle');
             const back = menuRow('Back', 'arrow_back');
             back.onclick = () => {
-                title.textContent = 'Hue Sync';
+                title.textContent = pluginName;
                 calibrationBulbs.hidden = true;
                 controls.hidden = false;
                 calibration.focus();
@@ -244,7 +245,7 @@
             controls.hidden = false;
             status.textContent = '';
         } catch {
-            status.textContent = 'Hue Sync is unavailable for this playback. Check the Hue Sync device and bulb settings.';
+            status.textContent = pluginName + ' is unavailable for this playback. Check the device and bulb settings.';
         }
     }
 
@@ -255,7 +256,7 @@
 
         const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
         const dialog = openDialog(`
-            <h2>Hue Sync · Calibrate light timing</h2>
+            <h2>${pluginName} · Calibrate light timing</h2>
             <p data-target></p>
             <video playsinline loop style="display:block;width:100%;aspect-ratio:16/9;background:#080808"></video>
             <p>Every click marks a color change. If the light changes late, increase the lead. If it changes early, decrease it.</p>
@@ -308,7 +309,7 @@
                 clearInterval(timer);
                 save.disabled = true;
                 for (const control of adjust) control.disabled = true;
-                status.textContent = 'Light sync is unavailable for this playback. Check the Hue Sync device settings and reopen calibration.';
+                status.textContent = 'Light sync is unavailable for this playback. Check the device settings and reopen calibration.';
             }).finally(() => { pending = undefined; });
         }
 
@@ -389,7 +390,7 @@
                 if (alive) status.textContent = 'Press Play on the test video to start.';
             });
         } catch {
-            if (alive) status.textContent = 'Calibration is unavailable. Use an admin account on the device configured for Hue Sync.';
+            if (alive) status.textContent = 'Calibration is unavailable. Use an admin account on the device configured for ' + pluginName + '.';
         }
     }
 
@@ -400,7 +401,7 @@
             const button = document.createElement('button');
             button.className = 'hueSyncPlayerButton paper-icon-button-light autoSize';
             button.type = 'button';
-            button.title = 'Hue Sync lighting';
+            button.title = pluginName;
             button.setAttribute('aria-label', button.title);
             button.setAttribute('aria-haspopup', 'dialog');
             button.setAttribute('aria-expanded', 'false');

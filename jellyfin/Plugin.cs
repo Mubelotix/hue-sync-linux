@@ -21,7 +21,7 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         Instance = this;
     }
 
-    public override string Name => "Hue Sync";
+    public override string Name => "HomeAssistant Lights";
     public override string Description => "Sync Home Assistant lights with video scene colors.";
     public override Guid Id => Guid.Parse("40328a87-83cf-41e6-bb91-d06352734703");
 
