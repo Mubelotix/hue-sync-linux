@@ -32,7 +32,7 @@
             color: var(--jf-palette-text-secondary, #bbb);
         }
         .hueSyncMenu [aria-pressed="false"] .check { visibility: hidden; }
-        .hueSyncMenu [role="status"]:empty { display: none; }
+        .hueSyncMenu [role="status"]:empty, .hueSyncMenu [data-analysis]:empty { display: none; }
         .videoOsdBottom.hueSyncMenuOpen { display: flex !important; opacity: 1; }
         .hueSyncPlayerButton { position: relative; overflow: visible; }
         .hueSyncProgress {
@@ -73,10 +73,13 @@
 
         function show(state) {
             const analyzing = state?.analyzing && state.enabled && state.selectedBulbs.length > 0;
+            const queued = analyzing && Number.isInteger(state.analysisQueuePosition);
             const percent = analyzing && Number.isInteger(state.analysisPercent) ? state.analysisPercent + '%' : null;
             badge.hidden = !analyzing;
-            badge.textContent = analyzing ? percent ?? '…' : '';
-            button.setAttribute('aria-label', analyzing ? pluginName + ', analyzing ' + (percent ?? 'video') : pluginName);
+            badge.textContent = analyzing ? (queued ? 'Queued' : percent ?? '…') : '';
+            const description = queued ? ', video analysis queued' : analyzing ? ', analyzing ' + (percent ?? 'video') : '';
+            button.setAttribute('aria-label', pluginName + description);
+            if (activeMenu?.button === button) activeMenu.showAnalysis(state);
             return analyzing;
         }
 
@@ -119,6 +122,12 @@
         return { button, movie, refresh, dispose() { stop(); listeners.abort(); } };
     }
 
+    function trackAnalysis(button, movie) {
+        if (analysisIndicator && analysisIndicator.button === button && analysisIndicator.movie === movie) return;
+        analysisIndicator?.dispose();
+        analysisIndicator = button && movie ? watchAnalysis(button, movie) : undefined;
+    }
+
     function openDialog(content) {
         const dialog = document.createElement('dialog');
         activeDialog = dialog;
@@ -157,6 +166,7 @@
         }
         const movie = playerVideo();
         if (!movie) return;
+        trackAnalysis(button, movie);
 
         const menu = document.createElement('div');
         menu.className = 'dialog actionSheet actionsheet-not-fullscreen hueSyncMenu';
@@ -168,6 +178,7 @@
             <div class="actionSheetContent">
                 <h2 class="actionSheetTitle" id="hueSyncMenuTitle">${pluginName}</h2>
                 <p class="actionSheetText" role="status">Loading lights…</p>
+                <p class="actionSheetText secondary" data-analysis></p>
                 <div class="actionSheetScroller" data-controls hidden>
                     <div data-bulbs role="group" aria-label="Bulbs for this playback">
                         <div class="actionsheetDivider" aria-hidden="true"></div>
@@ -181,6 +192,7 @@
         const calibrationBulbs = menu.querySelector('[data-calibration-bulbs]');
         const bulbs = menu.querySelector('[data-bulbs]');
         const status = menu.querySelector('[role=status]');
+        const analysisStatus = menu.querySelector('[data-analysis]');
         const enabled = menuRow('Light sync', 'lightbulb', true);
         const calibration = menuRow('Calibrate light timing', 'tune');
         calibration.hidden = true;
@@ -214,7 +226,22 @@
             const selected = new Set(state.selectedBulbs);
             for (const [entity, row] of bulbRows) row.setAttribute('aria-pressed', String(selected.has(entity)));
             calibration.disabled = !state.enabled || selected.size === 0;
+            showAnalysis(state);
             if (analysisIndicator?.button === button && analysisIndicator.movie === movie) analysisIndicator.refresh(state);
+        }
+
+        function showAnalysis(current) {
+            let message = '';
+            if (current?.analyzing && current.enabled && current.selectedBulbs.length > 0) {
+                if (Number.isInteger(current.analysisQueuePosition)) {
+                    message = 'Video analysis queued (position ' + current.analysisQueuePosition + ')';
+                } else if (Number.isInteger(current.analysisPercent)) {
+                    message = 'Analyzing video: ' + current.analysisPercent + '%';
+                } else {
+                    message = 'Waiting for video analysis…';
+                }
+            }
+            analysisStatus.textContent = message;
         }
 
         async function update(row, syncEnabled, selection) {
@@ -242,7 +269,7 @@
             }
         }
 
-        activeMenu = { menu, button, movie, close };
+        activeMenu = { menu, button, movie, close, showAnalysis };
         menu.addEventListener('toggle', event => { if (event.newState === 'closed') close(); });
         menu.addEventListener('keydown', event => {
             if (event.key !== 'Escape') return;
@@ -481,10 +508,10 @@
             audio.after(button);
         }
         const movie = playerVideo();
-        const button = document.querySelector('.hueSyncPlayerButton');
-        if (analysisIndicator?.movie !== movie || analysisIndicator?.button !== button) {
-            analysisIndicator?.dispose();
-            analysisIndicator = movie && button ? watchAnalysis(button, movie) : undefined;
+        if (analysisIndicator?.movie !== movie || !analysisIndicator?.button.isConnected) {
+            const buttons = movie ? [...document.querySelectorAll('.hueSyncPlayerButton')] : [];
+            const visible = buttons.find(button => button.getClientRects().length > 0);
+            trackAnalysis(visible ?? buttons[0], movie);
         }
     }
 
