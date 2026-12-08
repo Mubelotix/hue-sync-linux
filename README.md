@@ -14,7 +14,7 @@ You’ll need **Jellyfin 12.4 in Docker on Linux** and at least one color-capabl
    ```
 2. Open the **Catalog**, install **HomeAssistant Lights**, and restart Jellyfin.
 
-**Before the first release:** The catalog URL won’t work yet. To try the plugin now, run **HomeAssistant Lights for Jellyfin** from the **Actions** tab of a fork. Download the build artifact and extract the plugin ZIP into `/config/plugins/HomeAssistant Lights_0.1.0.0`, then restart Jellyfin.
+**Prefer to install manually?** Download the plugin ZIP from the [latest release](https://github.com/Mubelotix/hue-sync-linux/releases/latest), extract it into `/config/plugins/HomeAssistant Lights_0.1.0.0`, then restart Jellyfin.
 
 ## Connect your lights
 
