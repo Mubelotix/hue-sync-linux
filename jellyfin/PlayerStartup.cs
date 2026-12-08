@@ -8,6 +8,8 @@ namespace HueSync.Jellyfin;
 
 internal sealed class PlayerStartup : IStartupFilter
 {
+    private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
     {
         app.Use(async (context, proceed) =>
@@ -32,28 +34,23 @@ internal sealed class PlayerStartup : IStartupFilter
             try
             {
                 await proceed(context);
-                buffer.Position = 0;
-                if (response.StatusCode != StatusCodes.Status200OK
-                    || response.ContentType?.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) != true)
+                if (!response.HasStarted && !response.Headers.IsReadOnly
+                    && response.StatusCode == StatusCodes.Status200OK
+                    && response.ContentType?.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) == true
+                    && !response.Headers.ContainsKey(HeaderNames.ContentEncoding)
+                    && Inject(buffer) is { } bytes)
                 {
+                    response.ContentLength = bytes.Length;
+                    response.Headers.Remove(HeaderNames.ETag);
+                    response.Headers.Remove(HeaderNames.LastModified);
+                    response.Headers[HeaderNames.CacheControl] = "no-cache";
+                    await output.WriteAsync(bytes, context.RequestAborted);
+                }
+                else
+                {
+                    buffer.Position = 0;
                     await buffer.CopyToAsync(output, context.RequestAborted);
-                    return;
                 }
-
-                using var reader = new StreamReader(buffer);
-                var html = await reader.ReadToEndAsync(context.RequestAborted);
-                var head = html.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
-                if (head >= 0)
-                {
-                    html = html.Insert(head, "<script defer src=\"../HueSync/Player.js\"></script>");
-                }
-
-                var bytes = Encoding.UTF8.GetBytes(html);
-                response.ContentLength = bytes.Length;
-                response.Headers.Remove(HeaderNames.ETag);
-                response.Headers.Remove(HeaderNames.LastModified);
-                response.Headers[HeaderNames.CacheControl] = "no-cache";
-                await output.WriteAsync(bytes, context.RequestAborted);
             }
             finally
             {
@@ -62,4 +59,18 @@ internal sealed class PlayerStartup : IStartupFilter
         });
         next(app);
     };
+
+    private static byte[]? Inject(MemoryStream buffer)
+    {
+        try
+        {
+            var html = Utf8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+            var head = html.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
+            return head < 0 ? null : Utf8.GetBytes(html.Insert(head, "<script defer src=\"../HueSync/Player.js\"></script>"));
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
+    }
 }
