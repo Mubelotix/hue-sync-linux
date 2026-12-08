@@ -14,12 +14,12 @@ You’ll need **Jellyfin 12.4 in Docker on Linux** and at least one color-capabl
    ```
 2. Open the **Catalog**, install **HomeAssistant Lights**, and restart Jellyfin.
 
-**Prefer to install manually?** Download the plugin ZIP from the [latest release](https://github.com/Mubelotix/hue-sync-linux/releases/latest), extract it into `/config/plugins/HomeAssistant Lights_0.1.0.0`, then restart Jellyfin.
+**Prefer to install manually?** Download the plugin ZIP from the [latest release](https://github.com/Mubelotix/hue-sync-linux/releases/latest), extract it into its own folder under `/config/plugins`, then restart Jellyfin.
 
 ## Connect your lights
 
-1. In your Home Assistant profile, create a **long-lived access token**. Give it to the Jellyfin container as `HA_TOKEN`.
-2. In Jellyfin, open **Dashboard → Plugins → HomeAssistant Lights**. Enable lighting sync, enter your Home Assistant URL and the lights you want to use (for example, `light.living_room`), then select **Save**.
+1. In your Home Assistant profile, create a **long-lived access token**.
+2. In Jellyfin, open **Dashboard → Plugins → HomeAssistant Lights**. Enable lighting sync, enter your Home Assistant URL, paste the token, and list the lights you want to use (for example, `light.living_room`). Select **Save**.
 3. Play a video from your library. In **Jellyfin Web**, the lightbulb next to the audio and subtitle controls lets you turn sync on or off and choose which lights follow the video.
 
 ![HomeAssistant Lights settings in the Jellyfin dashboard](screenshots/settings.webp)

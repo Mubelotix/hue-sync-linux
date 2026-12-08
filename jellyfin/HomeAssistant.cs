@@ -22,20 +22,26 @@ internal sealed record LightSettings(Uri BaseUrl, string Token, string[] Entitie
             throw new InvalidDataException("Provide a comma-separated list of distinct Home Assistant light entity IDs");
         }
 
-        var token = Environment.GetEnvironmentVariable("HA_TOKEN")?.Trim();
-        var tokenFile = Environment.GetEnvironmentVariable("HA_TOKEN_FILE");
-        if (string.IsNullOrEmpty(token) && !string.IsNullOrEmpty(tokenFile))
+        var token = config.HomeAssistantToken?.Trim();
+        if (string.IsNullOrEmpty(token))
         {
-            token = File.ReadAllText(tokenFile).Trim();
+            token = Environment.GetEnvironmentVariable("HA_TOKEN")?.Trim();
+            var tokenFile = Environment.GetEnvironmentVariable("HA_TOKEN_FILE");
+            if (string.IsNullOrEmpty(token) && !string.IsNullOrEmpty(tokenFile))
+            {
+                token = File.ReadAllText(tokenFile).Trim();
+            }
         }
 
-        if (string.IsNullOrEmpty(token) || token.Any(c => c <= ' ' || c >= '\x7f'))
+        if (token is null || !IsValidToken(token))
         {
-            throw new InvalidDataException("Set a valid Home Assistant access token through HA_TOKEN or HA_TOKEN_FILE");
+            throw new InvalidDataException("Set a valid Home Assistant access token in the plugin settings or through HA_TOKEN or HA_TOKEN_FILE");
         }
 
         return new LightSettings(url, token, entities);
     }
+
+    internal static bool IsValidToken(string token) => token.Length > 0 && token.All(c => c > ' ' && c < '\x7f');
 }
 
 internal readonly record struct Rgb(int Red, int Green, int Blue);

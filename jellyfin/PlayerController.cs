@@ -14,6 +14,19 @@ public sealed class PlayerController(IAuthorizationContext authorization) : Cont
     [HttpGet("Player.js")]
     public FileStreamResult PlayerScript() => Resource("HueSync.Player.js", "text/javascript");
 
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [HttpPut("Settings")]
+    public IActionResult SetSettings([FromBody] LightingSettings settings)
+    {
+        if (settings.HomeAssistantToken is { } token && (settings.ClearHomeAssistantToken || !LightSettings.IsValidToken(token.Trim())))
+        {
+            return BadRequest();
+        }
+
+        Plugin.Instance!.SaveSettings(settings);
+        return NoContent();
+    }
+
     [Authorize]
     [HttpGet("PlaybackLights")]
     public async Task<ActionResult<PlaybackLights>> GetPlaybackLights()
@@ -91,5 +104,7 @@ public sealed record PlaybackLights(
     [property: JsonPropertyName("availableBulbs")] string[] AvailableBulbs,
     [property: JsonPropertyName("selectedBulbs")] string[] SelectedBulbs);
 public sealed record PlaybackLightSelection(Guid PlaybackId, bool Enabled, string[] SelectedBulbs);
+public sealed record LightingSettings(bool Enabled, string HomeAssistantUrl, string LightEntities, string DeviceId,
+    string? HomeAssistantToken, bool ClearHomeAssistantToken);
 public sealed record CalibrationProgress(string Id, string EntityId, long PositionTicks, bool Paused, int LeadMilliseconds);
 public sealed record CalibrationLead(string Id, int LeadMilliseconds);

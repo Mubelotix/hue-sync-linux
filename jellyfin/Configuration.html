@@ -14,8 +14,17 @@
                     <div class="inputContainer">
                         <label class="inputLabel inputLabelUnfocused" for="HueSyncUrl">Home Assistant URL</label>
                         <input is="emby-input" id="HueSyncUrl" type="url" placeholder="http://homeassistant:8123" />
-                        <div class="fieldDescription">Use a URL reachable from the Jellyfin container. Set the token via HA_TOKEN or HA_TOKEN_FILE on the server.</div>
+                        <div class="fieldDescription">Use a URL reachable from the Jellyfin server.</div>
                     </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="HueSyncToken">Home Assistant access token</label>
+                        <input is="emby-input" id="HueSyncToken" type="password" autocomplete="new-password" />
+                        <div class="fieldDescription" id="HueSyncTokenStatus">Paste a long-lived access token from your Home Assistant profile. Leave blank to use HA_TOKEN or HA_TOKEN_FILE from the Jellyfin container.</div>
+                    </div>
+                    <label class="checkboxContainer hide" id="HueSyncRemoveTokenRow">
+                        <input is="emby-checkbox" id="HueSyncRemoveToken" type="checkbox" />
+                        <span>Remove saved token</span>
+                    </label>
                     <div class="inputContainer">
                         <label class="inputLabel inputLabelUnfocused" for="HueSyncLights">Light entities</label>
                         <input is="emby-input" id="HueSyncLights" type="text" placeholder="light.left, light.right" />
@@ -26,12 +35,7 @@
                         <input is="emby-input" id="HueSyncDevice" type="text" />
                         <div class="fieldDescription">Copy the ID from Dashboard → Devices. Leave blank to allow the first active video session to use the lights.</div>
                     </div>
-                    <div class="inputContainer">
-                        <label class="inputLabel inputLabelUnfocused" for="HueSyncLead">Default light lead time (ms)</label>
-                        <input is="emby-input" id="HueSyncLead" type="number" min="-5000" max="5000" step="1" required />
-                        <div class="fieldDescription">Used for bulbs without their own calibration. Positive values send commands before the cut; negative values delay them.</div>
-                    </div>
-                    <button is="emby-button" type="submit" class="raised button-submit block">Save</button>
+                    <button is="emby-button" type="submit" class="raised button-submit block" id="HueSyncSave">Save</button>
                 </form>
                 <p>Use the lightbulb next to the audio and subtitle controls in Jellyfin Web to choose the bulbs for the current video. Administrators can also calibrate the light timing from that menu.</p>
             </div>
@@ -41,6 +45,22 @@
                 const page = document.querySelector('#HueSyncPage');
                 const pluginId = '40328a87-83cf-41e6-bb91-d06352734703';
                 const field = id => page.querySelector('#HueSync' + id);
+                let tokenSaved = false;
+
+                function showTokenStatus(saved) {
+                    tokenSaved = saved;
+                    field('Token').value = '';
+                    field('Token').disabled = false;
+                    field('RemoveToken').checked = false;
+                    field('RemoveTokenRow').classList.toggle('hide', !saved);
+                    field('TokenStatus').textContent = saved
+                        ? 'A token is saved. Leave this blank to keep it.'
+                        : 'Paste a long-lived access token from your Home Assistant profile. Leave blank to use HA_TOKEN or HA_TOKEN_FILE from the Jellyfin container.';
+                }
+
+                field('RemoveToken').addEventListener('change', () => {
+                    field('Token').disabled = field('RemoveToken').checked;
+                });
 
                 page.addEventListener('pageshow', async () => {
                     Dashboard.showLoadingMsg();
@@ -50,7 +70,7 @@
                         field('Url').value = config.HomeAssistantUrl;
                         field('Lights').value = config.LightEntities;
                         field('Device').value = config.DeviceId;
-                        field('Lead').value = config.LightLeadMilliseconds ?? 0;
+                        showTokenStatus(config.HasHomeAssistantToken === true);
                     } catch {
                         Dashboard.alert('Could not load HomeAssistant Lights settings.');
                     } finally {
@@ -59,19 +79,31 @@
                 });
                 field('Form').addEventListener('submit', async event => {
                     event.preventDefault();
+                    field('Save').disabled = true;
                     Dashboard.showLoadingMsg();
                     try {
-                        const config = await ApiClient.getPluginConfiguration(pluginId);
-                        config.Enabled = field('Enabled').checked;
-                        config.HomeAssistantUrl = field('Url').value.trim();
-                        config.LightEntities = field('Lights').value.trim();
-                        config.DeviceId = field('Device').value.trim();
-                        config.LightLeadMilliseconds = field('Lead').valueAsNumber;
-                        const result = await ApiClient.updatePluginConfiguration(pluginId, config);
-                        Dashboard.processPluginConfigurationUpdateResult(result);
+                        const clearHomeAssistantToken = field('RemoveToken').checked;
+                        const homeAssistantToken = clearHomeAssistantToken ? null : field('Token').value.trim() || null;
+                        const headers = { 'Content-Type': 'application/json' };
+                        ApiClient.setRequestHeaders(headers);
+                        const response = await fetch(ApiClient.getUrl('HueSync/Settings'), {
+                            method: 'PUT', headers,
+                            body: JSON.stringify({
+                                enabled: field('Enabled').checked,
+                                homeAssistantUrl: field('Url').value.trim(),
+                                lightEntities: field('Lights').value.trim(),
+                                deviceId: field('Device').value.trim(),
+                                homeAssistantToken,
+                                clearHomeAssistantToken
+                            })
+                        });
+                        if (!response.ok) throw new Error('Settings update failed');
+                        showTokenStatus(!clearHomeAssistantToken && (homeAssistantToken !== null || tokenSaved));
+                        Dashboard.alert('Settings saved.');
                     } catch {
                         Dashboard.alert('Could not save HomeAssistant Lights settings.');
                     } finally {
+                        field('Save').disabled = false;
                         Dashboard.hideLoadingMsg();
                     }
                 });

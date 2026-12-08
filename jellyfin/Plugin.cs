@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Controller;
@@ -31,7 +32,31 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     {
         lock (_settingsGate)
         {
+            if (configuration is PluginConfiguration settings)
+            {
+                settings.HomeAssistantToken = Configuration.HomeAssistantToken;
+            }
             base.UpdateConfiguration(configuration);
+        }
+    }
+
+    internal void SaveSettings(LightingSettings settings)
+    {
+        lock (_settingsGate)
+        {
+            var config = Configuration.Copy();
+            config.Enabled = settings.Enabled;
+            config.HomeAssistantUrl = settings.HomeAssistantUrl.Trim();
+            config.LightEntities = settings.LightEntities.Trim();
+            config.DeviceId = settings.DeviceId.Trim();
+            config.HomeAssistantToken = settings.ClearHomeAssistantToken
+                ? ""
+                : settings.HomeAssistantToken?.Trim() ?? config.HomeAssistantToken;
+            if (config.HasHomeAssistantToken && OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(ConfigurationFilePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            base.UpdateConfiguration(config);
         }
     }
 
@@ -45,16 +70,10 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                 return false;
             }
 
-            base.UpdateConfiguration(new PluginConfiguration
-            {
-                Enabled = config.Enabled,
-                HomeAssistantUrl = config.HomeAssistantUrl,
-                LightEntities = config.LightEntities,
-                DeviceId = config.DeviceId,
-                LightLeadMilliseconds = config.LightLeadMilliseconds,
-                LightTimings = [.. (config.LightTimings ?? []).Where(timing => timing.EntityId != entity),
-                    new LightTiming { EntityId = entity, LeadMilliseconds = milliseconds }],
-            });
+            var updated = config.Copy();
+            updated.LightTimings = [.. (config.LightTimings ?? []).Where(timing => timing.EntityId != entity),
+                new LightTiming { EntityId = entity, LeadMilliseconds = milliseconds }];
+            base.UpdateConfiguration(updated);
             return true;
         }
     }
@@ -71,8 +90,13 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     public int LightLeadMilliseconds { get; set; }
     public LightTiming[] LightTimings { get; set; } = [];
     public string HomeAssistantUrl { get; set; } = "";
+    [JsonIgnore]
+    public string HomeAssistantToken { get; set; } = "";
+    public bool HasHomeAssistantToken => !string.IsNullOrEmpty(HomeAssistantToken);
     public string LightEntities { get; set; } = "";
     public string DeviceId { get; set; } = "";
+
+    internal PluginConfiguration Copy() => (PluginConfiguration)MemberwiseClone();
 
     internal int LeadFor(string entity) => LightTimings?.FirstOrDefault(timing => timing.EntityId == entity)?.LeadMilliseconds
         ?? LightLeadMilliseconds;
