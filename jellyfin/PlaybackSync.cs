@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Threading.Channels;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Events;
 using MediaBrowser.Controller.Events.Session;
@@ -14,6 +15,7 @@ namespace HueSync.Jellyfin;
 
 internal sealed class PlaybackSync(
     IMediaSourceManager sources,
+    IDisplayPreferencesManager preferences,
     TimelineStore timelines,
     HomeAssistant lights,
     ILogger<PlaybackSync> logger) : BackgroundService,
@@ -23,6 +25,9 @@ internal sealed class PlaybackSync(
     IEventConsumer<SessionEndedEventArgs>
 {
     internal const long CalibrationDurationTicks = 78 * TimeSpan.TicksPerSecond;
+    // Use a dedicated preference namespace shared by all videos for a user.
+    private const string PreferencesClient = "HomeAssistant Lights";
+    private const string SyncEnabledPreference = "syncEnabled";
     // Matches the cuts and decoded colors of the bundled calibration video.
     private static readonly Scene[] CalibrationTimeline = Enumerable.Range(0, 20)
         .Select(index => new Scene(index * 39_000_000L, index % 2 == 0 ? [[181, 66, 77]] : [[68, 96, 182]]))
@@ -59,6 +64,8 @@ internal sealed class PlaybackSync(
             try
             {
                 var settings = LightSettings.Read(config);
+                var syncEnabled = preferences.ListCustomItemDisplayPreferences(args.Session.UserId, Guid.Empty, PreferencesClient)
+                    .GetValueOrDefault(SyncEnabledPreference) != "false";
                 var sourceId = string.IsNullOrEmpty(args.MediaSourceId) ? video.Id.ToString("N") : args.MediaSourceId;
                 var key = (video.Id, sourceId.ToUpperInvariant());
                 if (!_pendingAnalysis.TryGetValue(key, out var analysis))
@@ -69,7 +76,7 @@ internal sealed class PlaybackSync(
                 }
 
                 CancelLightUpdates();
-                _active = new Playback(analysis, args, settings);
+                _active = new Playback(analysis, args, settings, syncEnabled);
                 WakeScheduler();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -134,7 +141,15 @@ internal sealed class PlaybackSync(
                 return null;
             }
 
-            if (playback.SyncEnabled != selection.Enabled || !bulbs.SetEquals(playback.SelectedBulbs))
+            var syncChanged = playback.SyncEnabled != selection.Enabled;
+            if (syncChanged)
+            {
+                // Save before changing playback so a failed write leaves both states unchanged.
+                preferences.SetCustomItemDisplayPreferences(userId, Guid.Empty, PreferencesClient,
+                    selection.Enabled ? new() : new() { [SyncEnabledPreference] = "false" });
+            }
+
+            if (syncChanged || !bulbs.SetEquals(playback.SelectedBulbs))
             {
                 playback.BulbsToRefresh.UnionWith(playback.SyncEnabled ? bulbs.Except(playback.SelectedBulbs) : bulbs);
                 playback.SyncEnabled = selection.Enabled;
@@ -594,14 +609,14 @@ internal sealed class PlaybackSync(
         public int? Percent { get; set; }
     }
 
-    private sealed class Playback(VideoAnalysis analysis, PlaybackStartEventArgs args, LightSettings settings)
+    private sealed class Playback(VideoAnalysis analysis, PlaybackStartEventArgs args, LightSettings settings, bool syncEnabled)
     {
         public VideoAnalysis Analysis { get; } = analysis;
         public string SessionId { get; } = args.Session.Id;
         public string? PlaySessionId { get; } = args.PlaySessionId;
         public LightSettings Settings { get; } = settings;
         public Guid ControlsId { get; } = Guid.NewGuid();
-        public bool SyncEnabled { get; set; } = true;
+        public bool SyncEnabled { get; set; } = syncEnabled;
         public IReadOnlySet<string> SelectedBulbs { get; set; } = settings.Entities.ToHashSet(StringComparer.Ordinal);
         public HashSet<string> BulbsToRefresh { get; } = new(StringComparer.Ordinal);
         public LightClock Clock { get; } = new(Math.Max(0, args.PlaybackPositionTicks ?? 0), args.Session.PlayState?.IsPaused == true);
